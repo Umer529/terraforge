@@ -1,0 +1,182 @@
+{
+ "cement_bag": {
+  "points": 3492,
+  "size_m": [
+   0.46,
+   0.7,
+   0.18
+  ],
+  "source": "https://polyhaven.com/a/cement_bag"
+ },
+ "Barrel_01": {
+  "points": 5000,
+  "size_m": [
+   0.56,
+   0.56,
+   0.88
+  ],
+  "source": "https://polyhaven.com/a/Barrel_01"
+ },
+ "concrete_road_barrier": {
+  "points": 12000,
+  "size_m": [
+   1.54,
+   0.63,
+   0.82
+  ],
+  "source": "https://polyhaven.com/a/concrete_road_barrier"
+ },
+ "island_tree_02": {
+  "points": 120000,
+  "size_m": [
+   4.17,
+   4.05,
+   3.39
+  ],
+  "source": "https://polyhaven.com/a/island_tree_02"
+ },
+ "jacaranda_tree": {
+  "points": 160000,
+  "size_m": [
+   24.25,
+   18.99,
+   19.39
+  ],
+  "source": "https://polyhaven.com/a/jacaranda_tree"
+ },
+ "island_tree_01": {
+  "points": 140000,
+  "size_m": [
+   4.72,
+   4.76,
+   5.02
+  ],
+  "source": "https://polyhaven.com/a/island_tree_01"
+ },
+ "shrub_01": {
+  "points": 1549,
+  "size_m": [
+   2.56,
+   0.19,
+   0.39
+  ],
+  "source": "https://polyhaven.com/a/shrub_01"
+ },
+ "shrub_02": {
+  "points": 8662,
+  "size_m": [
+   6.05,
+   2.25,
+   1.67
+  ],
+  "source": "https://polyhaven.com/a/shrub_02"
+ },
+ "shrub_04": {
+  "points": 307,
+  "size_m": [
+   0.56,
+   0.12,
+   0.2
+  ],
+  "source": "https://polyhaven.com/a/shrub_04"
+ },
+ "tree_stump_01": {
+  "points": 8000,
+  "size_m": [
+   1.42,
+   1.58,
+   0.57
+  ],
+  "source": "https://polyhaven.com/a/tree_stump_01"
+ },
+ "concrete_road_barrier_02": {
+  "points": 12000,
+  "size_m": [
+   1.56,
+   0.44,
+   1.11
+  ],
+  "source": "https://polyhaven.com/a/concrete_road_barrier_02"
+ },
+ "portable_generator": {
+  "points": 12000,
+  "size_m": [
+   0.81,
+   0.56,
+   0.58
+  ],
+  "source": "https://polyhaven.com/a/portable_generator"
+ },
+ "barrel_03": {
+  "points": 5000,
+  "size_m": [
+   0.63,
+   0.63,
+   0.93
+  ],
+  "source": "https://polyhaven.com/a/barrel_03"
+ },
+ "Barrel_02": {
+  "points": 5000,
+  "size_m": [
+   0.49,
+   0.48,
+   0.88
+  ],
+  "source": "https://polyhaven.com/a/Barrel_02"
+ },
+ "boulder_01": {
+  "points": 10000,
+  "size_m": [
+   1.26,
+   1.82,
+   1.0
+  ],
+  "source": "https://polyhaven.com/a/boulder_01"
+ },
+ "namaqualand_stones_01": {
+  "points": 468,
+  "size_m": [
+   1.01,
+   0.11,
+   0.08
+  ],
+  "source": "https://polyhaven.com/a/namaqualand_stones_01"
+ },
+ "wooden_crate_01": {
+  "points": 6000,
+  "size_m": [
+   0.82,
+   0.41,
+   0.34
+  ],
+  "source": "https://polyhaven.com/a/wooden_crate_01"
+ },
+ "compost_bags": {
+  "points": 8000,
+  "size_m": [
+   1.82,
+   0.91,
+   0.7
+  ],
+  "source": "https://polyhaven.com/a/compost_bags"
+ },
+ "covered_car": {
+  "points": 30000,
+  "size_m": [
+   1.79,
+   4.38,
+   1.41
+  ],
+  "source": "https://polyhaven.com/a/covered_car"
+ },
+ "utility_box_02": {
+  "points": 8000,
+  "size_m": [
+   0.92,
+   0.43,
+   1.12
+  ],
+  "source": "https://polyhaven.com/a/utility_box_02"
+ }
+}

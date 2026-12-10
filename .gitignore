@@ -41,3 +41,4 @@ graphify-out/
 .env.*
 *.log
 *.zip
+tools/.cache/

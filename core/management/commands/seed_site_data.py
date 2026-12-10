@@ -54,7 +54,7 @@ def scene_block(stage):
             (17, -3), (6, -3), (-1, -1.5), (-7, 2.5), (-2, 4.5), (6, 3.5)]
     office = ds.Box(-17.5, 12.4, 6.06, 2.44, 2.6, A_ANG, np.array([214, 216, 219.0]), roof=np.array([168, 171, 175.0]))
     bricks = [ds.Box(17.5 + 2.6 * i, -11.8, 2.2, 1.1, 1.0, 20, ds.BRICK) for i in range(1 + stage // 2)]
-    piles = [ds.Pile(16, 11.5, 3.2, 2.6, 30, 1.1, ds.TOPSOIL, seed=11)]
+    piles = [ds.Pile(16, 11.5, 3.2, 2.6, 30, 1.1, ds.TOPSOIL, seed=11, texture="brown_mud_02")]
     sc = ds.Scene(extent=(-24, 31, -18, 20), path=rot(loop, A_ANG).tolist(), seed=100, slope=(0.012, -0.008),
                   piles=piles, boxes=[office, *bricks], grass=[0.45, 0.3, 0.25, 0.22][stage],
                   tracks=[rot([(26, -4), (14, -3), (6, -3)], A_ANG).tolist()] if stage else
@@ -71,13 +71,24 @@ def scene_block(stage):
                    for u in (-6.5, 0, 6.5) for v in (-2.4, 2.4)]
     sc.props = props_block(stage, pit)
     sc.rocks = [(24, 0, 3, 12), (-20, -12, 3, 8)] + ([(19, 3.5, 6, 30)] if stage else [])
+    if stage:
+        sc.props += [M("boulder_01", 24.5, 7.5, yaw=50, scale=0.45, solid=True), M("boulder_01", 22.5, -1.0, yaw=130, scale=0.3, solid=True)]
     return sc, pit
+
+
+M = ds.ModelProp
 
 
 def props_block(stage, pit):
     P = lambda u, v: rot([(u, v)], A_ANG)[0]
-    props = [ds.tree(-8, 14.2, 7.5, 2.8, seed=1), ds.tree(3, 14.6, 8.5, 3.1, seed=2), ds.tree(-20, -4, 6.5, 2.4, seed=3),
-             ds.tree(9, -14.5, 6.8, 2.5, seed=4), ds.water_tank(-16.2, 12.6)]
+    props = [ds.model_tree(-8, 14.2, 7.5, 2.8, seed=0), ds.model_tree(3, 14.6, 8.5, 3.1, seed=1), ds.model_tree(-20, -4, 6.5, 2.4, seed=2),
+             ds.model_tree(9, -14.5, 6.8, 2.5, seed=3), ds.water_tank(-16.2, 12.6),
+             M("covered_car", -11.2, 12.9, yaw=A_ANG + 2, solid=True), M("portable_generator", -13.4, 10.6, yaw=40, solid=True),
+             M("Barrel_01", -20.9, 10.4), M("barrel_03", -20.3, 10.9, yaw=30), M("utility_box_02", -21.4, 12.6, yaw=A_ANG + 90),
+             M("wooden_crate_01", -14.2, 14.0, yaw=12), M("shrub_02", -23, 6, scale=0.6), M("shrub_02", -22, -8, scale=0.7),
+             M("shrub_02", 27, 9, scale=0.6), M("tree_stump_01", 24, 14)]
+    props += ds.cement_stack(13.2, -12.6, A_ANG + 20)
+    props += ds.barrier_line((26.5, -9.5), (26.5, -1.5))
     if stage == 0:
         props += [ds.peg(*c) for c in pit.corners(0)]
         props += [ds.total_station(*P(-13, -11), 30), ds.worker(*P(-12.2, -11.6), 120, vest=(198, 222, 48), helmet=(240, 240, 236))]
@@ -144,11 +155,16 @@ def scene_trench(stage):
     yaw = math.degrees(math.atan2(d[1], d[0]))
     north = np.array([-d[1], d[0]]) / np.linalg.norm(d)
     at_t = lambda t, off: p0 + d * t + north * off
-    sc.props = [ds.tree(-19, -8.4, 7.2, 2.7, seed=21), ds.tree(21, -8.8, 6.4, 2.4, seed=22), ds.tree(-27, -7.6, 8, 3, seed=23),
+    sc.props = [ds.model_tree(-19, -8.4, 7.2, 2.7, seed=21), ds.model_tree(21, -8.8, 6.4, 2.4, seed=22), ds.model_tree(-27, -7.6, 8, 3, seed=23),
                 ds.excavator(*at_t(min(dug + 0.05, 0.97), 3.1), yaw, swing=-90, boom=30, arm=-72),
                 ds.worker(*at_t(dug - 0.06, 0.0), yaw + 90), ds.worker(*at_t(dug - 0.2, 1.3), yaw - 60, vest=(198, 222, 48)),
                 ds.worker(*(np.array([-3.5, -5.6])), 20, helmet=(240, 240, 236))]
     sc.props += ds.barrier([at_t(0.0, 1.25), at_t(dug, 1.25)], closed=False, spacing=3.0)
+    sc.props += ds.barrier_line((-24, 6.3), (22, 5.6), "concrete_road_barrier_02")
+    sc.props += ds.cement_stack(9, -8.6, 5, rows=2, cols=3, layers=4)
+    sc.props += [M("portable_generator", *at_t(dug - 0.12, -2.0), yaw=yaw + 80, solid=True), M("Barrel_02", 12.5, -9.6),
+                 M("Barrel_01", 13.2, -9.9, yaw=60), M("shrub_02", -29, -9, scale=0.6), M("shrub_02", 28, -9.5, scale=0.6),
+                 M("wooden_crate_01", 16.5, -9.2, yaw=20)]
     if stage == 1:
         sc.props.append(ds.dump_truck(-12, 5.4, 0, cab=(36, 92, 160), loaded=False))
     south = -north * 2.4
@@ -183,18 +199,23 @@ def measures_trench(stage):
 def scene_yard(stage):
     sand_h, sand_flat = [(2.8, 0.0), (1.9, 0.15), (3.1, 0.0)][stage]
     stone_h, stone_flat = [(2.4, 0.0), (2.7, 0.0), (1.5, 0.2)][stage]
-    piles = [ds.Pile(-10, 3, 7, 5, 15, sand_h, ds.SAND, flat=sand_flat, seed=31),
-             ds.Pile(5.5, 5, 5, 4.5, -10, stone_h, ds.STONE, flat=stone_flat, seed=32),
-             ds.Pile(12, -7, 3.6, 2.8, 40, 1.1, ds.BRICK, seed=33)]
+    piles = [ds.Pile(-10, 3, 7, 5, 15, sand_h, ds.SAND, flat=sand_flat, seed=31, texture="sand_01"),
+             ds.Pile(5.5, 5, 5, 4.5, -10, stone_h, ds.STONE, flat=stone_flat, seed=32, texture="gravel_stones"),
+             ds.Pile(12, -7, 3.6, 2.8, 40, 1.1, ds.BRICK, seed=33, texture="brick_gravel")]
     loader = [(-2, -9, 70), (14, 4, 160), (-16, -6, 20)][stage]
     loop = [(16 * math.cos(t), 10 * math.sin(t)) for t in np.linspace(math.pi, 3 * math.pi, 24)] + [(-16, 0), (16, -1)]
     sc = ds.Scene(extent=(-23, 23, -15, 15.5), path=loop, seed=300, slope=(0.004, 0.003), grass=0.08,
                   piles=piles,
                   boxes=[ds.Box(0, 14.2, 40, 0.23, 2.1, 0, ds.BRICK * 0.92)],
                   tracks=[[(-23, -12), (-4, -10), (10, -2), (23, -1)], [(-23, -4), (-12, -6), (6, -10)]])
-    sc.props = [ds.wheel_loader(*loader), ds.tree(-14, 16.8, 8, 3.2, seed=31), ds.tree(-2, 17.2, 7, 2.6, seed=32),
-                ds.tree(13, 16.6, 8.5, 3.3, seed=33), ds.tree(21.5, -13, 6.5, 2.5, seed=34),
-                ds.worker(loader[0] + 3.5, loader[1] - 2.5, 140)]
+    sc.props = [ds.wheel_loader(*loader), ds.model_tree(-14, 16.8, 8, 3.2, seed=31), ds.model_tree(-2, 17.2, 7, 2.6, seed=32),
+                ds.model_tree(13, 16.6, 8.5, 3.3, seed=33), ds.model_tree(21.5, -13, 6.5, 2.5, seed=34),
+                ds.worker(loader[0] + 3.5, loader[1] - 2.5, 140),
+                M("compost_bags", -19, 12.6, yaw=0), M("compost_bags", -17.4, 12.8, yaw=8), M("Barrel_01", 19.5, 12.5),
+                M("barrel_03", 20.2, 12.2, yaw=40), M("portable_generator", 18, 11.8, yaw=180, solid=True),
+                M("boulder_01", 21, -6, yaw=10, scale=0.5, solid=True), M("shrub_02", -22, -12, scale=0.7),
+                M("shrub_02", 22, 8, scale=0.6)]
+    sc.props += ds.barrier_line((22.5, -13.5), (22.5, -7.5))
     if stage == 1:
         sc.props.append(ds.dump_truck(-6, -8.5, 200))
     sc.rocks = [(0, -10, 3.5, 18), (19, 0, 3, 10)]
@@ -218,8 +239,11 @@ def scene_borrow(seed):
     sc.hollows = hollows
     sc.water_level = -1.45
     sc.props = [ds.excavator(15.5, -4.5, 165, swing=10, boom=26, arm=-78), ds.dump_truck(19.5, -10.5, 205),
-                ds.tree(-20, -11, 7, 2.8, seed=41), ds.tree(-21, 9.5, 8, 3, seed=42), ds.tree(11, 13.5, 6.5, 2.5, seed=43),
-                ds.worker(13, -7.5, 60)]
+                ds.model_tree(-20, -11, 7, 2.8, seed=41), ds.model_tree(-21, 9.5, 8, 3, seed=42), ds.model_tree(11, 13.5, 6.5, 2.5, seed=43),
+                ds.worker(13, -7.5, 60), M("boulder_01", -14, -9, yaw=80, scale=0.6, solid=True),
+                M("boulder_01", 9, 9.5, yaw=200, scale=0.4, solid=True), M("boulder_01", -9, 9, yaw=130, scale=0.3, solid=True),
+                M("shrub_02", -22, 0, scale=0.6), M("shrub_02", 20, 6, scale=0.7), M("shrub_02", -6, -14, scale=0.6),
+                M("tree_stump_01", 4, -12), M("Barrel_02", 18, -6.5)]
     sc.rocks = [(-4, 1, 9, 25), (6, -2, 6, 15)]
     return sc, hollows
 

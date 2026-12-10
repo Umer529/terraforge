@@ -16,10 +16,51 @@ import json
 import math
 import zipfile
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import uniform_filter
 from scipy.spatial import cKDTree
+from PIL import Image
+
+# Photo-scanned CC0 textures from Poly Haven (https://polyhaven.com, public domain), downsized to
+# ~8 mm/pixel. They give surfaces the colour detail of real camera images instead of flat colours.
+TEX_DIR = Path(__file__).resolve().parent / "demo_assets" / "textures"
+_TEX = {}
+
+
+def _texture(name):
+    if name not in _TEX:
+        img = np.asarray(Image.open(TEX_DIR / f"{name}.jpg").convert("RGB"), np.float32)
+        size = json.loads((TEX_DIR / "textures.json").read_text())[name]["size_m"]
+        _TEX[name] = (img, size, img.reshape(-1, 3).mean(0))
+    return _TEX[name]
+
+
+def tex(name, u, v, scale=1.0):
+    """Photo colour of a texture at surface coordinates (u, v) in metres, tiled at its real-world size."""
+    img, size, _ = _texture(name)
+    h, w = img.shape[:2]
+    x = (np.floor(np.asarray(u) / (size * scale) * w) % w).astype(np.int64)
+    y = (np.floor(np.asarray(v) / (size * scale) * h) % h).astype(np.int64)
+    return img[y, x]
+
+
+def tex_mix(name, u, v, blend):
+    """Two differently rotated/scaled lookups blended by a noise field, so tiling does not repeat visibly."""
+    a = tex(name, u, v)
+    b = tex(name, 0.71 * u - 0.70 * v + 13.1, 0.70 * u + 0.71 * v + 7.3, 1.7)
+    w = np.clip(np.asarray(blend), 0, 1)[:, None]
+    return a * (1 - w) + b * w
+
+
+def tex_detail(name, u, v, blend=None):
+    """Texture divided by its mean colour: multiplies a base colour with real surface detail."""
+    t = tex_mix(name, u, v, blend) if blend is not None else tex(name, u, v)
+    return t / _texture(name)[2]
+
+
+PILE_TEXTURES = {"sand": "sand_01", "stone": "gravel_stones", "brick": "brick_gravel", "topsoil": "brown_mud_02"}
 
 EARTH_R = 6378137.0
 SUN = np.array([-0.50, -0.62, 0.60])  # late-morning sun from the south-west, ~37 deg high
@@ -84,6 +125,7 @@ class Pile:
     colour: np.ndarray
     flat: float = 0.0  # fraction of the height cut off by a loader
     seed: int = 0
+    texture: str = None  # Poly Haven texture used as the photo colour; None = soil detail on `colour`
 
     def height(self, e, n):
         u, v = local(e, n, self.ce, self.cn, self.ang)
@@ -270,59 +312,72 @@ class Scene:
     def colour(self, e, n, z, parts, rng):
         patch = self.c_patch(e, n)
         fine = self.c_fine(e, n)
+        blend = 0.5 + 0.5 * self.c_patch(e * 1.7 + 40, n * 1.7 - 25)
         undisturbed = (parts["cut"] <= 0.02) & (parts["piles"] <= 0.02) & (parts["windrow"] <= 0.02)
+
+        # undisturbed ground: dusty alluvial soil with stones, darker dry-mud patches, dry and green grass
+        soil = tex_mix("dry_ground_rocks", e, n, blend) * np.array([0.92, 0.95, 1.02])
+        soil = soil * (1 - 0.35 * np.clip(patch, 0, 1)[:, None]) + tex_mix("brown_mud_dry", e, n, blend) * 0.35 * np.clip(patch, 0, 1)[:, None]
         grass_amt = np.clip((patch - (1 - 2 * self.grass)) * 1.1 + 0.25 * fine, 0, 1) * undisturbed
-        grass_amt = grass_amt * (rng.random(len(e)) < 0.35 + 0.65 * grass_amt)  # tufts, bare soil between
-        green = np.where((patch > 0.9)[:, None], GRASS, DRY_GRASS) * (0.8 + 0.4 * rng.random((len(e), 1)))
-        col = SOIL[None] * (1 - grass_amt[:, None]) + green * grass_amt[:, None]
-        # excavated faces show the soil layers: dark topsoil, silty clay, sandy silt, moist clay at depth
+        green = np.where((patch > 0.85)[:, None], tex_mix("leafy_grass", e, n, blend), tex_mix("grass_path_2", e, n, blend))
+        col = soil * (1 - grass_amt[:, None]) + green * grass_amt[:, None]
+
+        # excavated faces: soil layers (dark topsoil, silty clay, sandy silt, moist clay) with real soil detail
         d = parts["cut"] + 0.07 * fine
         strata = np.column_stack([np.interp(d, STRATA_D, STRATA_C[:, k]) for k in range(3)])
-        col = np.where((parts["cut"] > 0.02)[:, None], strata, col)
-        speck = rng.random(len(e))
-        col = col * np.where(speck < 0.025, 0.72, np.where(speck > 0.985, 1.18, 1.0))[:, None]  # pebbles, clods
+        cut_tex = np.where((parts["cut"] > 1.0)[:, None], tex_detail("dry_mud_field_001", e, n, blend),
+                           tex_detail("brown_mud_dry", e, n, blend))
+        col = np.where((parts["cut"] > 0.02)[:, None], strata * cut_tex, col)
+
         tr = self.track_depth(e, n)
-        col = np.where((tr > 0.01)[:, None], TRACK, col)
+        col = np.where((tr > 0.01)[:, None], TRACK * tex_detail("gravel_road", e, n, blend), col)
         for p0, p1, width, scol in self.strips:
-            d, _ = seg_dist(e, n, p0, p1)
-            col = np.where((d < width / 2)[:, None], scol * (0.94 + 0.06 * fine[:, None]), col)
+            dd, _ = seg_dist(e, n, p0, p1)
+            col = np.where((dd < width / 2)[:, None], scol * tex_detail("gravel_road", e, n, blend) * 1.1, col)
         if self.trench and self.trench.get("backfilled"):
-            d, t = seg_dist(e, n, self.trench["p0"], self.trench["p1"])
-            col = np.where(((t <= self.trench["backfilled"]) & (d < self.trench["width"] / 2 + 0.6))[:, None], BACKFILL, col)
-        col = np.where((parts["windrow"] > 0.02)[:, None], SOIL_FRESH * 1.05, col)
+            dd, t = seg_dist(e, n, self.trench["p0"], self.trench["p1"])
+            col = np.where(((t <= self.trench["backfilled"]) & (dd < self.trench["width"] / 2 + 0.6))[:, None],
+                           BACKFILL * tex_detail("brown_mud_02", e, n, blend), col)
+        col = np.where((parts["windrow"] > 0.02)[:, None], SOIL_FRESH * 1.08 * tex_detail("brown_mud_dry", e, n, blend), col)
         for p in self.piles:  # material of the highest pile at each point
             on = (p.height(e, n) > 0.01) & (p.height(e, n) >= parts["piles"] - 1e-9)
-            col = np.where(on[:, None], p.colour, col)
+            if not on.any():
+                continue
+            if p.texture:
+                pc = tex_mix(p.texture, e, n, blend)
+            else:
+                pc = p.colour * tex_detail("dry_ground_rocks", e, n, blend)
+            col = np.where(on[:, None], pc, col)
         if self.pcc is not None:
             pit = self.pits[self.pcc[0]]
             u, _ = local(e, n, pit.ce, pit.cn, pit.ang)
             floor = pit.depth_at(e, n) >= pit.depth - 1e-6
-            col = np.where((floor & (u < -pit.length / 2 + pit.length * self.pcc[1]))[:, None], PCC, col)
-        col = np.where((parts["pad"] > 0)[:, None], CONCRETE, col)
-        col = np.where(parts["water"][:, None], WATER, col)
+            col = np.where((floor & (u < -pit.length / 2 + pit.length * self.pcc[1]))[:, None],
+                           tex_mix("concrete_floor_01", e, n, blend), col)
+        col = np.where((parts["pad"] > 0)[:, None], tex("dirty_concrete", e, n) * 1.05, col)
+        col = np.where(parts["water"][:, None], WATER * (0.95 + 0.1 * fine[:, None]), col)
+
         # sun shading from the surface normal
         d = 0.06
         gx = (self.height(e + d, n) - self.height(e - d, n)) / (2 * d)
         gy = (self.height(e, n + d) - self.height(e, n - d)) / (2 * d)
         nrm = np.column_stack([-gx, -gy, np.ones_like(gx)])
         nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
-        shade = 0.52 + 0.55 * np.clip(nrm @ SUN, 0, 1)
-        # bucket-teeth scrape marks down steep cut faces
-        steep = (parts["cut"] > 0.05) & (nrm[:, 2] < 0.9)
-        shade = shade * np.where(steep, 1 + 0.07 * np.sin((e * 0.71 + n * 0.71) * 2 * math.pi / 0.42), 1.0)
+        shade = 0.55 + 0.5 * np.clip(nrm @ SUN, 0, 1)
         shade = np.where(parts["water"], 0.9, shade)
-        col = col * shade[:, None] * (1 + 0.06 * patch[:, None] + 0.05 * fine[:, None])
-        return np.clip(col + rng.normal(0, 6, col.shape), 0, 255)
+        return np.clip(col * shade[:, None] + rng.normal(0, 3, col.shape), 0, 255)
 
     # ---- solid objects
     def object_points(self, rng, density=900):
         """Points on objects, their colours, and a mask of points on solid objects (which hide the ground)."""
-        pts, cols, solid = [], [], []
+        pts, cols, solid, nrms, both = [], [], [], [], []
         for prop in self.props:
             z0 = float(self.height(np.array([prop.ce]), np.array([prop.cn]))[0])
-            p, c = prop.sample(rng, density, z0)
+            p, c, nm, ts = prop.sample(rng, density, z0)
             pts.append(p)
             cols.append(c)
+            nrms.append(nm)
+            both.append(ts)
             solid.append(np.full(len(p), prop.solid))
         for ce, cn, radius, count in self.rocks:
             for _ in range(count):
@@ -332,24 +387,29 @@ class Scene:
                 size = rng.uniform(0.06, 0.22)
                 tone = rng.choice([0, 1])
                 base = np.array([128, 122, 112.0]) if tone else SOIL_FRESH * 1.1
-                p, c = sample_ellipsoid(rng, np.array([re, rn, z0]), np.array([size, size * rng.uniform(0.7, 1.2), size * 0.6]),
-                                        base, density, upper_only=True, noise=0.15)
+                p, c, nm = sample_ellipsoid(rng, np.array([re, rn, z0]), np.array([size, size * rng.uniform(0.7, 1.2), size * 0.6]),
+                                            base, density, upper_only=True, noise=0.15, texture=("dry_ground_rocks", 0.8))
                 pts.append(p)
                 cols.append(c)
+                nrms.append(nm)
+                both.append(np.zeros(len(p), bool))
                 solid.append(np.zeros(len(p), bool))
         for b in self.boxes:
             z0 = float(self.height(np.array([b.ce]), np.array([b.cn]))[0])
             R = Rz(b.ang)
-            if b.roof is not None:
-                pattern = container_pattern
+            texture = top_texture = None
+            if b.roof is not None:  # site office cabin: corrugated painted steel, door and windows
+                pattern, texture, top_texture = container_pattern, ("painted_metal_shutter", 0.9), ("rusty_painted_metal", 0.5)
             elif np.allclose(b.colour, BRICK) or np.allclose(b.colour, BRICK * 0.92):
-                pattern = brick_pattern
+                pattern, texture = None, ("red_bricks_02", "photo")
             else:
-                pattern = None
-            p, c = sample_box(rng, (b.ce, b.cn, z0 + b.height / 2), R, (b.length, b.width, b.height), b.colour, density,
-                              top=b.roof, pattern=pattern)
+                pattern, texture = None, ("dirty_concrete", 0.6)
+            p, c, nm = sample_box(rng, (b.ce, b.cn, z0 + b.height / 2), R, (b.length, b.width, b.height), b.colour, density,
+                                  top=b.roof, pattern=pattern, texture=texture, top_texture=top_texture)
             pts.append(p)
             cols.append(c)
+            nrms.append(nm)
+            both.append(np.zeros(len(p), bool))
             solid.append(np.ones(len(p), bool))
         for p in self.pipes:
             z0 = float(self.ground(np.array([p.ce]), np.array([p.cn]))[0])
@@ -362,11 +422,14 @@ class Scene:
             nz = np.sin(th)
             shade = 0.55 + 0.45 * np.clip(0.7 * nz + 0.3 * np.cos(th), 0, 1)
             pts.append(np.column_stack([e, n, z0 + w]))
-            cols.append(np.clip(PCC[None] * shade[:, None] + rng.normal(0, 5, (m, 3)), 0, 255))
+            detail = tex("concrete", u, th * p.radius).mean(1) / _texture("concrete")[2].mean()
+            cols.append(np.clip(PCC[None] * (shade * (0.4 + 0.6 * detail))[:, None] + rng.normal(0, 3, (m, 3)), 0, 255))
+            nrms.append(np.column_stack([-s * np.cos(th), c * np.cos(th), np.sin(th)]))
+            both.append(np.ones(m, bool))  # pipes are open: the inside is visible too
             solid.append(np.ones(m, bool))
         if not pts:
-            return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, bool)
-        return np.vstack(pts), np.vstack(cols), np.concatenate(solid)
+            return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, bool), np.zeros((0, 3)), np.zeros(0, bool)
+        return np.vstack(pts), np.vstack(cols), np.concatenate(solid), np.vstack(nrms), np.concatenate(both)
 
 
 # --------------------------------------------------------------------------- detailed props
@@ -377,18 +440,27 @@ def _shade(nrm, rng):
     return 0.32 + 0.22 * sky + 0.55 * lam + rng.normal(0, 0.015, len(lam))
 
 
-def _finish(rng, pts, base, nrm, mult=None):
+def _finish(rng, pts, base, nrm, mult=None, tex_uv=None, texture=None):
+    """texture = (name, strength): strength "photo" uses the photo colour itself, a number blends in its detail."""
     col = np.broadcast_to(np.asarray(base, float), (len(pts), 3)).copy()
     if mult is not None:
         col *= np.asarray(mult, float).reshape(len(pts), -1)
+    if texture is not None:
+        name, strength = texture
+        t = tex(name, tex_uv[0], tex_uv[1])
+        if strength == "photo":
+            col = t * (col / np.asarray(base, float).clip(1)) if mult is not None else t.copy()
+        else:
+            lum = t.mean(1, keepdims=True) / _texture(name)[2].mean()
+            col *= 1 + strength * (lum - 1)
     col *= _shade(nrm, rng)[:, None]
-    return pts, np.clip(col + rng.normal(0, 4, col.shape), 0, 255)
+    return pts, np.clip(col + rng.normal(0, 4, col.shape), 0, 255), nrm
 
 
-def sample_box(rng, centre, R, size, colour, density, top=None, skip=("-z",), pattern=None):
+def sample_box(rng, centre, R, size, colour, density, top=None, skip=("-z",), pattern=None, texture=None, top_texture=None):
     """Points on the faces of an oriented box. pattern(a, face) -> colour multiplier (n,) or (n,3)."""
     centre, size = np.asarray(centre, float), np.asarray(size, float)
-    pts, cols = [], []
+    pts, cols, nrms = [], [], []
     for k, ax in enumerate("xyz"):
         for sgn in (1, -1):
             face = ("+" if sgn > 0 else "-") + ax
@@ -405,15 +477,17 @@ def sample_box(rng, centre, R, size, colour, density, top=None, skip=("-z",), pa
             nrm = np.tile(R[:, k] * sgn, (m, 1))
             base = top if (face == "+z" and top is not None) else colour
             mult = pattern(a, face) if pattern else None
-            p, c = _finish(rng, centre + a @ R.T, base, nrm, mult)
+            tx = top_texture if (face == "+z" and top_texture is not None) else texture
+            p, c, nm = _finish(rng, centre + a @ R.T, base, nrm, mult, (a[:, i] + 7.3 * k, a[:, j] + 3.1 * sgn), tx)
             pts.append(p)
             cols.append(c)
+            nrms.append(nm)
     if not pts:
-        return np.zeros((0, 3)), np.zeros((0, 3))
-    return np.vstack(pts), np.vstack(cols)
+        return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3))
+    return np.vstack(pts), np.vstack(cols), np.vstack(nrms)
 
 
-def sample_cylinder(rng, p0, p1, r, colour, density, caps=True, pattern=None):
+def sample_cylinder(rng, p0, p1, r, colour, density, caps=True, pattern=None, texture=None):
     p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
     d = p1 - p0
     L = float(np.linalg.norm(d))
@@ -426,17 +500,17 @@ def sample_cylinder(rng, p0, p1, r, colour, density, caps=True, pattern=None):
     radial = np.outer(np.cos(th), e1) + np.outer(np.sin(th), e2)
     pts, nrm = p0 + np.outer(t * L, ax) + r * radial, radial
     mult = pattern(t * L, th) if pattern else None
-    out = [_finish(rng, pts, colour, nrm, mult)]
+    out = [_finish(rng, pts, colour, nrm, mult, (th * r, t * L), texture)]
     if caps:
         mc = rng.poisson(math.pi * r * r * density)
         if mc:
             rr, th = r * np.sqrt(rng.random(mc)), rng.uniform(0, 2 * math.pi, mc)
             disc = np.outer(rr * np.cos(th), e1) + np.outer(rr * np.sin(th), e2)
             out.append(_finish(rng, p1 + disc, np.asarray(colour) * 0.9, np.tile(ax, (mc, 1))))
-    return np.vstack([o[0] for o in out]), np.vstack([o[1] for o in out])
+    return np.vstack([o[0] for o in out]), np.vstack([o[1] for o in out]), np.vstack([o[2] for o in out])
 
 
-def sample_ellipsoid(rng, c, radii, colour, density, noise=0.0, upper_only=False, jitter_col=0.0):
+def sample_ellipsoid(rng, c, radii, colour, density, noise=0.0, upper_only=False, jitter_col=0.0, texture=None):
     radii = np.asarray(radii, float)
     p = (4 * math.pi * ((radii[0] * radii[1]) ** 1.6 + (radii[0] * radii[2]) ** 1.6 + (radii[1] * radii[2]) ** 1.6) / 3) ** (1 / 1.6)
     m = max(rng.poisson(p * density * (0.5 if upper_only else 1)), 1)
@@ -449,7 +523,13 @@ def sample_ellipsoid(rng, c, radii, colour, density, noise=0.0, upper_only=False
     nrm = u / radii
     nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
     mult = 1 + jitter_col * rng.normal(size=(m, 1)) if jitter_col else None
-    return _finish(rng, pts, colour, nrm, mult)
+    return _finish(rng, pts, colour, nrm, mult, (pts[:, 0] + pts[:, 2] * 0.7, pts[:, 1] - pts[:, 2] * 0.7), texture)
+
+
+def _shade_like(cols):
+    """Rough shading factor of already-lit colours, so mud blended in keeps the light and shadow."""
+    lum = cols.mean(1, keepdims=True)
+    return np.clip(lum / max(float(np.median(lum)), 1.0), 0.4, 1.4)
 
 
 def Rz(a):
@@ -471,30 +551,111 @@ class Prop:
     prims: list  # ("box", centre, R, size, colour, kw) | ("cyl", p0, p1, r, colour, kw) | ("ell", c, radii, colour, kw)
     dens: float = 1.0  # density multiplier
     solid: bool = True  # hides the ground beneath it from the scanner (machines); trees and people do not
+    mud: float = 0.0  # height (m) of dried mud splashed up from the ground (machines, trucks)
+    grime: bool = False  # weathered paint texture on every part without its own texture
+    two_sided: bool = False  # thin or porous (tape, foliage): seen from both sides by the scanner
 
     def sample(self, rng, density, z0):
         R0, o = Rz(self.yaw), np.array([self.ce, self.cn, z0])
-        pts, cols = [], []
+        pts, cols, nrms = [], [], []
         for pr in self.prims:
             kind, kw = pr[0], dict(pr[-1])
             dn = density * self.dens * kw.pop("dens", 1.0)
+            if self.grime and "texture" not in kw:
+                kw["texture"] = GRIME
             if kind == "box":
                 _, c, R, size, colour, _ = pr
-                p, col = sample_box(rng, o + R0 @ np.asarray(c, float), R0 @ R, size, np.asarray(colour, float), dn, **kw)
+                p, col, nm = sample_box(rng, o + R0 @ np.asarray(c, float), R0 @ R, size, np.asarray(colour, float), dn, **kw)
             elif kind == "cyl":
                 _, p0, p1, r, colour, _ = pr
-                p, col = sample_cylinder(rng, o + R0 @ np.asarray(p0, float), o + R0 @ np.asarray(p1, float), r,
+                p, col, nm = sample_cylinder(rng, o + R0 @ np.asarray(p0, float), o + R0 @ np.asarray(p1, float), r,
                                          np.asarray(colour, float), dn, **kw)
             else:
                 _, c, radii, colour, _ = pr
-                p, col = sample_ellipsoid(rng, o + R0 @ np.asarray(c, float), radii, np.asarray(colour, float), dn, **kw)
+                p, col, nm = sample_ellipsoid(rng, o + R0 @ np.asarray(c, float), radii, np.asarray(colour, float), dn, **kw)
             pts.append(p)
             cols.append(col)
-        return np.vstack(pts), np.vstack(cols)
+            nrms.append(nm)
+        pts, cols, nrms = np.vstack(pts), np.vstack(cols), np.vstack(nrms)
+        if self.mud:
+            w = np.clip(1 - (pts[:, 2] - z0) / self.mud, 0, 1) ** 1.4
+            w = w * (0.55 + 0.45 * rng.random(len(w)))
+            dust = SOIL * 0.82 * tex_detail("brown_mud_dry", pts[:, 0] + pts[:, 2], pts[:, 1] - pts[:, 2])
+            cols = cols * (1 - w[:, None]) + dust * w[:, None] * _shade_like(cols)
+        return pts, cols, nrms, np.full(len(pts), self.two_sided)
+
+
+MODEL_DIR = Path(__file__).resolve().parent / "demo_assets" / "models"
+_MODELS = {}
+
+
+@dataclass
+class ModelProp:
+    """A photo-textured CC0 model (tree, barrier, cement bags ...) as pre-sampled coloured points."""
+    name: str
+    ce: float
+    cn: float
+    yaw: float = 0.0
+    scale: float = 1.0
+    solid: bool = False
+    keep: float = 0.85  # share of the model's surface the phone captures
+    dz: float = 0.0  # height above the ground (stacked items)
+
+    def sample(self, rng, density, z0):
+        if self.name not in _MODELS:
+            d = np.load(MODEL_DIR / f"{self.name}.npz")
+            _MODELS[self.name] = (d["xyz"].astype(np.float64), d["rgb"].astype(np.float64),
+                                  d["nrm"].astype(np.float64) / 127.0, d["two_sided"])
+        xyz, rgb, nrm, both = _MODELS[self.name]
+        frac = min(1.0, density / 900.0) * self.keep * min(1.0, self.scale ** 2)
+        pick = rng.random(len(xyz)) < frac
+        R = Rz(self.yaw)
+        p = (xyz[pick] * self.scale) @ R.T + np.array([self.ce, self.cn, z0 + self.dz])
+        nm = nrm[pick] @ R.T
+        nm /= np.linalg.norm(nm, axis=1, keepdims=True).clip(1e-6)
+        ts = both[pick]
+        lit = np.where(ts, np.abs(nm @ SUN), np.clip(nm @ SUN, 0, 1))
+        sky = 0.5 + 0.5 * np.where(ts, np.abs(nm[:, 2]), nm[:, 2])
+        shade = 0.34 + 0.22 * sky + 0.5 * lit
+        col = np.clip(rgb[pick] * shade[:, None] * 1.08 + rng.normal(0, 3, (len(p), 3)), 0, 255)
+        p = p + rng.normal(0, 0.006, p.shape)
+        return p, col, nm, ts
+
+
+def _model_height(name):
+    return json.loads((MODEL_DIR / "models.json").read_text())[name]["size_m"][2]
+
+
+def model_tree(ce, cn, h=7.0, r=None, seed=0):
+    """Real tree model (jacaranda / broadleaf), scaled to height h."""
+    name = ["jacaranda_tree", "island_tree_01", "island_tree_02"][seed % 3]
+    return ModelProp(name, ce, cn, yaw=(seed * 67) % 360, scale=h / _model_height(name), keep=0.7)
+
+
+def cement_stack(ce, cn, yaw, rows=3, cols=4, layers=5):
+    """Stacked 50 kg cement bags."""
+    R = Rz(yaw)
+    out = []
+    for k in range(layers):
+        for i in range(rows):
+            for j in range(cols):
+                off = R @ np.array([(i - (rows - 1) / 2) * 0.72, (j - (cols - 1) / 2) * 0.47, 0])
+                out.append(ModelProp("cement_bag", ce + off[0], cn + off[1], yaw + 90 + (k % 2) * 2, keep=0.8, dz=0.17 * k))
+    return out
+
+
+def barrier_line(p0, p1, name="concrete_road_barrier"):
+    """Row of precast concrete jersey barriers between two points."""
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    L = float(np.linalg.norm(p1 - p0))
+    yaw = math.degrees(math.atan2(*(p1 - p0)[::-1]))
+    n = max(1, int(L / 1.6))
+    return [ModelProp(name, *(p0 + (p1 - p0) * (k + 0.5) / n), yaw=yaw + (k % 2) * 1.5, keep=0.8, solid=True) for k in range(n)]
 
 
 I3 = np.eye(3)
-YELLOW = [224, 168, 30]
+YELLOW = [206, 160, 44]  # weathered construction-machine yellow
+GRIME = ("rusty_painted_metal", 0.55)  # streaks, chips and dirt on painted steel
 DARK = [46, 46, 48]
 GLASS = [44, 58, 66]
 STEEL = [150, 152, 156]
@@ -506,74 +667,165 @@ def _stripes(period, axis, lo=0.82):
     return lambda a, face: np.where((a[:, axis] / period) % 1 < 0.5, 1.0, lo)
 
 
+
+def _cab_pattern(size):
+    hx, hy, hz = np.asarray(size) / 2
+
+    def pat(a, face):
+        if face in ("+z", "-z"):
+            return np.ones((len(a), 3))
+        i = 1 if face in ("+x", "-x") else 0
+        edge = (np.abs(a[:, i]) > (hy if i else hx) - 0.07) | (a[:, 2] > hz - 0.08) | (a[:, 2] < -hz + 0.35)
+        refl = 1 + 0.9 * np.clip((a[:, 2] + 0.2 * a[:, i]) / hz, 0, 1)
+        glass = np.column_stack([0.25 * refl, 0.3 * refl, 0.34 * refl])
+        return np.where(edge[:, None], 1.0, glass)
+    return pat
+
+
+def _wheel(u, v, r, width, out_sign, rim=(150, 150, 146)):
+    """Tyre with tread, plus the steel rim visible on the outside."""
+    tread = lambda t, th: np.where((th * r / 0.11) % 1 < 0.45, 0.75, 1.0)
+    return [("cyl", (u, v - width / 2, r), (u, v + width / 2, r), r, TYRE, {"pattern": tread, "texture": None}),
+            ("cyl", (u, v + out_sign * width / 2, r), (u, v + out_sign * (width / 2 + 0.015), r), r * 0.58, rim, {})]
+
+
 def excavator(ce, cn, yaw, swing=0.0, boom=38.0, arm=-62.0, bucket=-105.0):
-    """Tracked excavator (~20 t class), generic yellow livery."""
+    """Tracked hydraulic excavator (~20 t class), generic yellow livery, weathered."""
     Rs = Rz(swing)
     S = lambda v: Rs @ np.asarray(v, float)
-    prims = [
-        ("box", (0, 1.15, 0.42), I3, (4.3, 0.62, 0.84), DARK, {"pattern": _stripes(0.19, 0, 0.7)}),
-        ("box", (0, -1.15, 0.42), I3, (4.3, 0.62, 0.84), DARK, {"pattern": _stripes(0.19, 0, 0.7)}),
-        ("box", (0, 0, 0.75), I3, (2.4, 1.7, 0.5), DARK, {}),
-        ("cyl", (0, 0, 1.0), (0, 0, 1.15), 0.75, DARK, {}),
-        ("box", S((-0.35, 0, 1.65)), Rs, (3.2, 2.5, 0.95), YELLOW, {}),
-        ("box", S((-2.05, 0, 1.6)), Rs, (0.55, 2.5, 1.05), np.array(YELLOW) * 0.9, {}),
-        ("box", S((-1.05, -0.45, 2.25)), Rs, (1.7, 1.45, 0.25), YELLOW, {}),
-        ("box", S((0.75, 0.72, 2.75)), Rs, (1.05, 0.95, 1.25), GLASS, {"top": YELLOW,
-                                                                       "pattern": lambda a, f: np.where(np.abs(a[:, 2]) > 0.5, 2.6, 1.0)}),
-        ("cyl", S((-1.3, -0.9, 2.35)), S((-1.3, -0.9, 3.0)), 0.06, DARK, {}),
+    grouser = _stripes(0.17, 0, 0.62)
+    shoes = lambda t, th: np.where((th * 0.43 / 0.17) % 1 < 0.5, 1.0, 0.62)
+    prims = []
+    for side in (1, -1):
+        v = 1.12 * side
+        prims += [("box", (0, v, 0.45), I3, (3.5, 0.6, 0.62), DARK, {"pattern": grouser, "texture": ("rusty_painted_metal", 0.3)}),
+                  ("cyl", (1.78, v - 0.3, 0.42), (1.78, v + 0.3, 0.42), 0.42, DARK, {"pattern": shoes}),
+                  ("cyl", (-1.78, v - 0.3, 0.44), (-1.78, v + 0.3, 0.44), 0.44, DARK, {"pattern": shoes}),
+                  ("box", (0, v + 0.31 * side, 0.45), I3, (3.0, 0.04, 0.32), np.array(DARK) * 1.35, {})]
+        for k in range(5):
+            prims.append(("cyl", (-1.2 + 0.6 * k, v + 0.31 * side, 0.2), (-1.2 + 0.6 * k, v + 0.34 * side, 0.2), 0.1, [70, 70, 70], {}))
+    prims += [("box", (0, 0, 0.62), I3, (2.4, 1.6, 0.42), DARK, {}),
+              ("cyl", (0, 0, 0.85), (0, 0, 1.0), 0.8, DARK, {})]
+    # upper structure
+    prims += [
+        ("box", S((-0.2, 0, 1.13)), Rs, (3.1, 2.5, 0.26), YELLOW, {}),
+        ("box", S((-1.05, 0, 1.68)), Rs, (1.5, 2.5, 0.85), YELLOW, {"top_texture": ("painted_metal_shutter", 0.6)}),
+        ("box", S((-1.95, 0, 1.6)), Rs, (0.45, 2.5, 1.0), np.array(YELLOW) * 0.92, {}),
+        ("cyl", S((-2.15, -1.25, 1.62)), S((-2.15, 1.25, 1.62)), 0.47, np.array(YELLOW) * 0.92, {}),
+        ("box", S((0.55, -0.78, 1.62)), Rs, (1.35, 0.92, 0.72), YELLOW, {}),
+        ("cyl", S((-0.6, -0.75, 2.1)), S((-0.6, -0.75, 2.75)), 0.065, [40, 40, 40], {}),
     ]
-    pivot = S((1.05, -0.3, 1.9))
-    d1 = S((math.cos(math.radians(boom)), 0, math.sin(math.radians(boom))))
-    tip1 = pivot + d1 * 5.2
-    prims.append(("box", pivot + d1 * 2.6, Rs @ Ry(boom), (5.2, 0.5, 0.62), YELLOW, {}))
-    prims.append(("cyl", S((1.2, -0.3, 1.25)), pivot + d1 * 2.4 - S((0, 0, 0.35)), 0.09, CHROME, {}))
-    d2 = S((math.cos(math.radians(arm)), 0, math.sin(math.radians(arm))))
-    tip2 = tip1 + d2 * 2.9
-    prims.append(("box", tip1 + d2 * 1.45, Rs @ Ry(arm), (2.9, 0.38, 0.48), YELLOW, {}))
-    prims.append(("cyl", tip1 - d1 * 1.6 + S((0, 0, 0.42)), tip1 + S((0, 0, 0.45)), 0.08, CHROME, {}))
-    d3 = S((math.cos(math.radians(bucket)), 0, math.sin(math.radians(bucket))))
-    prims.append(("box", tip2 + d3 * 0.45, Rs @ Ry(bucket), (0.9, 1.05, 0.75), np.array(DARK) * 1.3, {}))
-    return Prop(ce, cn, yaw, prims)
+    cab_size = (1.05, 0.98, 1.55)
+    prims += [("box", S((0.55, 0.72, 2.05)), Rs, cab_size, YELLOW, {"pattern": _cab_pattern(cab_size), "top": YELLOW}),
+              ("box", S((0.55, 0.72, 2.86)), Rs, (1.12, 1.04, 0.07), YELLOW, {})]
+    for u in (-1.75, -0.3):  # handrail posts and rail on the engine hood
+        prims.append(("cyl", S((u, -1.15, 2.1)), S((u, -1.15, 2.5)), 0.022, YELLOW, {}))
+    prims.append(("cyl", S((-1.75, -1.15, 2.5)), S((-0.3, -1.15, 2.5)), 0.022, YELLOW, {}))
+    # boom (bent, tapered), arm, bucket and hydraulic cylinders
+    pivot = S((1.0, -0.2, 1.45))
+    a1, a2 = boom + 18, boom - 22
+    d1 = S((math.cos(math.radians(a1)), 0, math.sin(math.radians(a1))))
+    knee = pivot + d1 * 2.9
+    d2 = S((math.cos(math.radians(a2)), 0, math.sin(math.radians(a2))))
+    tip1 = knee + d2 * 2.7
+    prims += [("box", pivot + d1 * 1.45, Rs @ Ry(a1), (2.95, 0.55, 0.72), YELLOW, {}),
+              ("box", knee + d2 * 1.35, Rs @ Ry(a2), (2.8, 0.5, 0.58), YELLOW, {})]
+    for off in (0.36, -0.36):
+        base = S((1.25, -0.2 + off, 1.25))
+        prims.append(("cyl", base, pivot + d1 * 2.0 + S((0, off, -0.25)), 0.08, CHROME, {}))
+        prims.append(("cyl", base, base + (pivot + d1 * 2.0 - base) * 0.45, 0.11, YELLOW, {}))
+    d3 = S((math.cos(math.radians(arm)), 0, math.sin(math.radians(arm))))
+    tip2 = tip1 + d3 * 2.9
+    prims += [("box", tip1 + d3 * 1.45, Rs @ Ry(arm), (3.0, 0.42, 0.5), YELLOW, {}),
+              ("cyl", knee + S((0, 0, 0.42)), tip1 + S((0, 0, 0.45)), 0.075, CHROME, {}),
+              ("cyl", knee + S((0, 0, 0.42)), knee + (tip1 - knee) * 0.5 + S((0, 0, 0.44)), 0.1, YELLOW, {})]
+    d4 = S((math.cos(math.radians(bucket)), 0, math.sin(math.radians(bucket))))
+    bc = tip2 + d4 * 0.5
+    prims += [("box", bc, Rs @ Ry(bucket), (0.95, 1.1, 0.55), np.array(DARK) * 1.6, {"texture": ("rusty_painted_metal", 0.7)}),
+              ("cyl", bc - S((0, 0.55, 0)) - d4 * 0.25, bc + S((0, 0.55, 0)) - d4 * 0.25, 0.3, np.array(DARK) * 1.6, {"texture": ("rusty_painted_metal", 0.7)})]
+    for k in range(5):
+        prims.append(("box", tip2 + d4 * 1.0 + S((0, -0.44 + 0.22 * k, 0)), Rs @ Ry(bucket), (0.16, 0.07, 0.05), [90, 88, 84], {}))
+    return Prop(ce, cn, yaw, prims, mud=0.9, grime=True)
 
 
 def wheel_loader(ce, cn, yaw, lift=-8.0):
-    wheel = lambda u, v: ("cyl", (u, v - 0.28, 0.78), (u, v + 0.28, 0.78), 0.78, TYRE, {})
+    """Articulated wheel loader (~3 m3 bucket)."""
+    cab_size = (1.25, 1.35, 1.4)
     prims = [
-        ("box", (-1.9, 0, 1.45), I3, (2.4, 2.0, 1.25), YELLOW, {}),
-        ("box", (-0.35, 0, 1.2), I3, (1.4, 1.7, 0.8), YELLOW, {}),
-        ("box", (-0.45, 0, 2.45), I3, (1.25, 1.35, 1.35), GLASS, {"top": YELLOW,
-                                                                  "pattern": lambda a, f: np.where(np.abs(a[:, 2]) > 0.55, 2.6, 1.0)}),
-        ("box", (1.0, 0, 1.0), I3, (1.4, 1.1, 0.6), YELLOW, {}),
-        ("box", (-3.2, 0, 1.7), I3, (0.3, 2.1, 1.0), np.array(YELLOW) * 0.85, {}),
-        ("cyl", (-2.6, 0.6, 2.05), (-2.6, 0.6, 2.75), 0.07, DARK, {}),
-        wheel(-1.9, 1.1), wheel(-1.9, -1.1), wheel(1.15, 1.1), wheel(1.15, -1.1),
+        ("box", (-1.95, 0, 1.45), I3, (2.3, 1.95, 1.15), YELLOW, {"top_texture": ("painted_metal_shutter", 0.6)}),
+        ("box", (-3.15, 0, 1.4), I3, (0.15, 1.95, 1.0), [40, 40, 40], {"pattern": _stripes(0.06, 2, 0.4)}),
+        ("box", (-0.4, 0, 1.15), I3, (1.4, 1.6, 0.7), YELLOW, {}),
+        ("box", (-0.45, 0, 2.2), I3, cab_size, YELLOW, {"pattern": _cab_pattern(cab_size), "top": YELLOW}),
+        ("box", (-0.45, 0, 2.95), I3, (1.4, 1.5, 0.08), YELLOW, {}),
+        ("box", (1.05, 0, 0.95), I3, (1.3, 1.05, 0.55), YELLOW, {}),
+        ("cyl", (-2.5, 0.55, 2.0), (-2.5, 0.55, 2.75), 0.065, [40, 40, 40], {}),
+        ("box", (-1.95, 1.05, 1.0), I3, (1.4, 0.12, 0.5), [40, 40, 40], {}),
+        ("box", (-1.95, -1.05, 1.0), I3, (1.4, 0.12, 0.5), [40, 40, 40], {}),
     ]
-    for v in (0.62, -0.62):
-        a0 = np.array([0.4, v, 1.6])
+    for u in (-1.9, 1.2):
+        prims += _wheel(u, 1.08, 0.78, 0.6, 1) + _wheel(u, -1.08, 0.78, 0.6, -1)
+    for v in (0.6, -0.6):
+        a0 = np.array([0.4, v, 1.55])
         d = np.array([math.cos(math.radians(lift)), 0, math.sin(math.radians(lift))])
-        prims.append(("box", a0 + d * 1.3, Ry(lift), (2.6, 0.22, 0.42), YELLOW, {}))
-    prims.append(("box", (3.2, 0, 0.7), I3, (0.95, 2.7, 0.85), np.array(DARK) * 1.4, {"skip": ("-z", "+z")}))
-    prims.append(("box", (2.8, 0, 0.3), I3, (0.95, 2.7, 0.06), np.array(DARK) * 1.4, {}))
-    return Prop(ce, cn, yaw, prims)
+        prims.append(("box", a0 + d * 1.35, Ry(lift), (2.7, 0.2, 0.45), YELLOW, {}))
+        prims.append(("cyl", (0.6, v * 0.6, 1.05), a0 + d * 1.6 + np.array([0, 0, -0.2]), 0.07, CHROME, {}))
+    bucket = {"texture": ("rusty_painted_metal", 0.8)}
+    prims += [("box", (3.3, 0, 0.55), I3, (0.06, 2.75, 0.95), np.array(DARK) * 1.5, bucket),
+              ("box", (2.95, 0, 0.1), I3, (0.75, 2.75, 0.06), np.array(DARK) * 1.5, bucket),
+              ("cyl", (2.75, -1.37, 0.55), (2.75, 1.37, 0.55), 0.45, np.array(DARK) * 1.5, bucket),
+              ("box", (2.95, 1.37, 0.5), I3, (0.75, 0.05, 0.8), np.array(DARK) * 1.5, bucket),
+              ("box", (2.95, -1.37, 0.5), I3, (0.75, 0.05, 0.8), np.array(DARK) * 1.5, bucket)]
+    return Prop(ce, cn, yaw, prims, mud=1.0, grime=True)
 
 
 def dump_truck(ce, cn, yaw, cab=(176, 38, 34), loaded=True):
-    wheel = lambda u, v: ("cyl", (u, v - 0.2, 0.52), (u, v + 0.2, 0.52), 0.52, TYRE, {})
+    """Two-axle-rear tipper (10-wheeler) as used on Pakistani sites, weathered."""
+    cab = np.asarray(cab, float)
+    body = np.array([96, 104, 112.0])
+    cab_size = (1.75, 2.35, 1.55)
+
+    def cab_pat(a, face):
+        out = np.ones((len(a), 3))
+        if face == "+x":
+            glass = (a[:, 2] > 0.05) & (np.abs(a[:, 1]) < 1.05) & (a[:, 2] < 0.68)
+            grille = (a[:, 2] < -0.3) & (np.abs(a[:, 1]) < 0.75)
+            lights = (a[:, 2] < -0.45) & (np.abs(a[:, 1]) > 0.85)
+            out = np.where(glass[:, None], [0.22, 0.27, 0.3], out)
+            out = np.where(grille[:, None], np.where(((a[:, 2] * 25) % 1 < 0.5)[:, None], 0.25, 0.45), out)
+            out = np.where(lights[:, None], 1.9, out)
+        elif face in ("+y", "-y"):
+            win = (a[:, 2] > 0.1) & (a[:, 0] > 0.0) & (a[:, 2] < 0.65)
+            out = np.where(win[:, None], [0.22, 0.27, 0.3], out)
+        return out
+
     prims = [
-        ("box", (3.05, 0, 1.85), I3, (1.7, 2.4, 1.9), cab, {"pattern": lambda a, f: np.where(
-            (f in ("+x", "+y", "-y")) & (a[:, 2] > 0.15), 0.38, 1.0)}),
-        ("box", (3.9, 0, 1.1), I3, (0.1, 2.3, 0.5), STEEL, {}),
-        ("box", (0, 0, 0.95), I3, (6.6, 1.0, 0.35), DARK, {}),
-        ("box", (-0.9, 0, 1.35), I3, (4.4, 2.4, 0.1), [92, 102, 116], {}),
-        ("box", (-0.9, 1.2, 1.9), I3, (4.4, 0.08, 1.1), [92, 102, 116], {"pattern": _stripes(0.55, 0, 0.88)}),
-        ("box", (-0.9, -1.2, 1.9), I3, (4.4, 0.08, 1.1), [92, 102, 116], {"pattern": _stripes(0.55, 0, 0.88)}),
-        ("box", (1.3, 0, 2.0), I3, (0.08, 2.4, 1.3), [92, 102, 116], {}),
-        ("box", (-3.1, 0, 1.9), I3, (0.08, 2.4, 1.1), [92, 102, 116], {}),
-        wheel(2.7, 1.05), wheel(2.7, -1.05), wheel(-0.9, 1.05), wheel(-0.9, -1.05), wheel(-2.1, 1.05), wheel(-2.1, -1.05),
+        ("box", (3.1, 0, 1.95), I3, cab_size, cab, {"pattern": cab_pat}),
+        ("box", (3.1, 0, 2.77), I3, (1.65, 2.25, 0.1), cab * 0.95, {}),
+        ("box", (4.05, 0, 0.72), I3, (0.22, 2.45, 0.35), [60, 60, 62], {}),
+        ("box", (4.02, 1.32, 2.15), I3, (0.05, 0.18, 0.32), [30, 30, 30], {}),
+        ("box", (4.02, -1.32, 2.15), I3, (0.05, 0.18, 0.32), [30, 30, 30], {}),
+        ("box", (0.2, 0.42, 0.95), I3, (7.2, 0.18, 0.3), DARK, {}),
+        ("box", (0.2, -0.42, 0.95), I3, (7.2, 0.18, 0.3), DARK, {}),
+        ("cyl", (1.6, -1.0, 0.85), (0.7, -1.0, 0.85), 0.27, [150, 150, 150], {}),
+        ("box", (-0.9, 0, 1.38), I3, (4.6, 2.45, 0.12), body, {}),
+        ("box", (-0.9, 1.22, 1.95), I3, (4.6, 0.06, 1.05), body, {"pattern": _stripes(0.6, 0, 0.82)}),
+        ("box", (-0.9, -1.22, 1.95), I3, (4.6, 0.06, 1.05), body, {"pattern": _stripes(0.6, 0, 0.82)}),
+        ("box", (1.38, 0, 2.15), I3, (0.08, 2.45, 1.5), body, {}),
+        ("box", (1.75, 0, 2.86), I3, (0.75, 2.4, 0.05), body, {}),
+        ("box", (-3.2, 0, 1.95), I3, (0.08, 2.45, 1.05), body, {}),
     ]
+    for k in range(7):  # vertical stiffeners on the tipper sides
+        for v in (1.27, -1.27):
+            prims.append(("box", (-3.0 + 0.7 * k, v, 1.95), I3, (0.07, 0.05, 1.05), body * 0.85, {}))
+    for u in (2.75, -0.75, -1.9):
+        prims += _wheel(u, 1.0, 0.52, 0.32, 1) + _wheel(u, -1.0, 0.52, 0.32, -1)
+    for u in (-0.75, -1.9):  # mud flaps behind the rear axles
+        for v in (1.0, -1.0):
+            prims.append(("box", (u - 0.6, v, 0.45), I3, (0.02, 0.4, 0.5), [25, 25, 25], {}))
     if loaded:
-        prims.append(("ell", (-0.9, 0, 2.2), (2.0, 1.05, 0.55), SOIL_FRESH * 1.05, {"upper_only": True, "noise": 0.1}))
-    return Prop(ce, cn, yaw, prims)
+        prims.append(("ell", (-0.9, 0, 2.3), (2.05, 1.08, 0.55), SOIL_FRESH * 1.05,
+                      {"upper_only": True, "noise": 0.1, "texture": ("dry_ground_rocks", 0.9)}))
+    return Prop(ce, cn, yaw, prims, mud=0.9, grime=True)
 
 
 def tree(ce, cn, h=7.0, r=2.6, seed=0):
@@ -581,19 +833,19 @@ def tree(ce, cn, h=7.0, r=2.6, seed=0):
     rng = np.random.default_rng(seed)
     lean = rng.normal(0, 0.12, 2)
     top = np.array([lean[0] * h * 0.3, lean[1] * h * 0.3, h * 0.55])
-    prims = [("cyl", (0, 0, 0), top, 0.17 + 0.02 * h / 7, [96, 82, 68], {"caps": False})]
+    prims = [("cyl", (0, 0, 0), top, 0.17 + 0.02 * h / 7, [96, 82, 68], {"caps": False, "texture": ("bark_brown_01", "photo")})]
     for _ in range(3):
         a = rng.uniform(0, 2 * math.pi)
         end = top + np.array([math.cos(a) * r * 0.6, math.sin(a) * r * 0.6, h * 0.18])
-        prims.append(("cyl", top - np.array([0, 0, 0.4]), end, 0.07, [90, 78, 64], {"caps": False}))
+        prims.append(("cyl", top - np.array([0, 0, 0.4]), end, 0.07, [90, 78, 64], {"caps": False, "texture": ("bark_brown_01", "photo")}))
     for _ in range(rng.integers(6, 10)):
         a, rr = rng.uniform(0, 2 * math.pi), r * rng.uniform(0.1, 0.65)
         c = np.array([math.cos(a) * rr, math.sin(a) * rr, h * rng.uniform(0.68, 0.86)]) + np.array([*lean * h * 0.3, 0])
         rad = r * rng.uniform(0.45, 0.7)
         green = np.array([rng.uniform(62, 92), rng.uniform(92, 122), rng.uniform(40, 58)])
         prims.append(("ell", c, (rad, rad * rng.uniform(0.85, 1.15), rad * 0.72), green,
-                      {"noise": 0.28, "jitter_col": 0.12, "dens": 0.45}))
-    return Prop(ce, cn, rng.uniform(0, 360), prims, solid=False)
+                      {"noise": 0.28, "jitter_col": 0.1, "dens": 0.45, "texture": ("leafy_grass", 0.9)}))
+    return Prop(ce, cn, rng.uniform(0, 360), prims, solid=False, two_sided=True)
 
 
 def worker(ce, cn, yaw, vest=(236, 118, 30), helmet=(236, 200, 40), pose=0.0):
@@ -644,7 +896,7 @@ def barrier(points, closed=True, spacing=2.4, height=1.05):
                 ("box", (seg / 2, 0, height - 0.06), I3, (seg, 0.006, 0.075), [226, 222, 214],
                  {"skip": ("-z", "+z", "+x", "-x"), "pattern": lambda q, f: np.where(
                      (((q[:, 0] + 50) / 0.3).astype(int) % 2 == 0)[:, None], 1.0, np.array([[0.95, 0.3, 0.27]]))}),
-            ], dens=5, solid=False))
+            ], dens=5, solid=False, two_sided=True))
     return props
 
 
@@ -666,7 +918,7 @@ def brick_pattern(a, face):
 
 
 def container_pattern(a, face):
-    mult = 1 + 0.07 * np.sin((a[:, 0] + a[:, 1]) * 2 * math.pi / 0.3)
+    mult = np.ones(len(a))
     if face == "-y":  # front: door and two windows
         door = (a[:, 0] > -2.4) & (a[:, 0] < -1.5) & (a[:, 2] < 0.75)
         win = ((np.abs(a[:, 0] - 0.2) < 0.6) | (np.abs(a[:, 0] - 1.9) < 0.6)) & (np.abs(a[:, 2] - 0.15) < 0.4)
@@ -713,7 +965,18 @@ def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg
     rgb = scene.colour(e, n, z, parts, rng)
     xyz = np.column_stack([e, n, z + rng.normal(0, 0.006, len(z))])
 
-    opts, ocol, osolid = scene.object_points(rng, density * 1.15)
+    opts, ocol, osolid, onrm, oboth = scene.object_points(rng, density * 1.15)
+    if len(opts):
+        # the phone only records surfaces that face it at some point along the walk
+        cams, _ = resample(scene.path, 1.5)
+        cams3 = np.column_stack([cams, scene.height(cams[:, 0], cams[:, 1]) + 1.4])
+        _, nearc = cKDTree(cams).query(opts[:, :2], k=min(10, len(cams)), workers=-1)
+        facing = np.zeros(len(opts), bool)
+        for j in range(nearc.shape[1]):
+            v = cams3[nearc[:, j]] - opts
+            facing |= (np.einsum("ij,ij->i", v, onrm) > 0.05 * np.linalg.norm(v, axis=1))
+        seen = oboth | facing
+        opts, ocol, osolid = opts[seen], ocol[seen], osolid[seen]
     if osolid.any():  # the scanner cannot see the ground beneath machines, containers, pipes
         cell = 0.12
         sp = opts[osolid]
@@ -733,6 +996,13 @@ def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg
         xyz, rgb = np.vstack([xyz, opts[ok]]), np.vstack([rgb, ocol[ok]])
 
     xyz, rgb = xyz.copy(), rgb * light(scene, xyz, n_ground, rng)[:, None]
+    # each point is coloured from the frame taken nearest to it: auto-exposure and white balance drift along the walk
+    _, near = cKDTree(walk).query(xyz[:, :2], workers=-1)
+    sw = near * 0.25
+    ph = rng.uniform(0, 2 * math.pi, 3)
+    expo = 1 + 0.055 * np.sin(2 * math.pi * sw / 23 + ph[0]) + 0.03 * np.sin(2 * math.pi * sw / 7.5 + ph[1])
+    wb = 0.025 * np.sin(2 * math.pi * sw / 31 + ph[2])
+    rgb = rgb * expo[:, None] * np.column_stack([1 + wb, np.ones_like(wb), 1 - wb])
 
     if max_points and len(xyz) > max_points:
         pick = rng.choice(len(xyz), max_points, replace=False)
