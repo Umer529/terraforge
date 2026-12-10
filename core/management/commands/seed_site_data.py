@@ -248,11 +248,234 @@ def scene_borrow(seed):
     return sc, hollows
 
 
+# --------------------------------------------------------------------------- site E: double-storey house (1 kanal)
+
+E_XS, E_YS = [0, 4.2, 8.4, 12.6], [0, 4.0, 8.0, 12.0, 16.0]
+E_C = (0.0, 0.6)  # building centre: front face at n = -7.4, plinth 0.45 m
+E_STAGE = [dict(slabs=0, col_up=1.0, walls=(0.35,), deck=True, props_in=(1,)),
+           dict(slabs=1, col_up=0.6, walls=(1.0,), props_in=(1,)),
+           dict(slabs=2, walls=(1.0, 1.0), parapet=True, mumty=True, scaffold=True)]
+BEIGE, OFF_WHITE = [222, 206, 176], [212, 210, 200]
+
+
+def boundary(walls, colour=ds.BRICK * 0.92, h=2.1):
+    """Plot boundary walls from (p0, p1) pairs (axis-aligned)."""
+    out = []
+    for (e0, n0), (e1, n1) in walls:
+        if abs(n1 - n0) < 1e-6:
+            out.append(ds.Box((e0 + e1) / 2, n0, abs(e1 - e0), 0.23, h, 0, np.asarray(colour, float)))
+        else:
+            out.append(ds.Box(e0, (n0 + n1) / 2, abs(n1 - n0), 0.23, h, 90, np.asarray(colour, float)))
+    return out
+
+
+def on(prop, dz):
+    prop.dz = dz
+    return prop
+
+
+def scene_house(stage):
+    ce, cn = E_C
+    st = E_STAGE[stage]
+    walk = [(-22, -16.5), (22, -16.5), (21, -14.8), (1.5, -14.8), (1.5, -11.5), (-7.1, -10.5), (-7.1, 12.6), (7.1, 12.6),
+            (7.1, -10.2), (-4.2, -9.0), (-4.2, -5.5), (-4.2, 4.5), (0, 2.5), (0, -4.5), (4.2, -3.5), (4.2, 6.0), (-0.5, 7.6), (-4.2, 6.2)]
+    if stage == 1:  # site engineer walks the new first-floor slab
+        h = 3.2 + 1.4
+        walk += [(-4.2, 8.2, h), (-4.6, -5.5, h), (4.6, -5.5, h), (4.6, 6.5, h), (-1.0, 6.5, h), (-1.0, -2.0, h), (-4.2, 6.0, h), (-4.2, 4.0)]
+    if stage == 2:  # ... and the roof
+        h1, h2 = 3.2 + 1.4, 6.4 + 1.4
+        walk += [(-4.2, 8.2, h1), (0.5, 5.0, h1), (0.5, -4.5, h1), (-4.0, 6.0, h1), (-4.6, 7.0, h2), (-4.6, -6.0, h2), (4.8, -6.0, h2),
+                 (4.8, 7.4, h2), (-1.5, 7.4, h2), (-1.0, -1.0, h2), (-4.2, 6.0, h2), (-4.2, 4.0)]
+    walk += [(-4.2, -9.5), (1.5, -11.5), (1.5, -15.0), (-21, -15.0)]
+    walls = [((-7.7, -13.3), (-7.7, 14.3)), ((7.7, -13.3), (7.7, 14.3)), ((-7.7, 14.3), (7.7, 14.3)),
+             ((-23.1, 14.3), (-7.7, 14.3)), ((7.7, 14.3), (23.1, 14.3))]
+    sc = ds.Scene(extent=(-25, 25, -21, 17), path=walk, seed=500, slope=(0.003, -0.002), grass=0.3,
+                  boxes=boundary(walls) + boundary([((-7.7, -13.3), (-1.0, -13.3)), ((3.5, -13.3), (7.7, -13.3))], h=1.5)
+                  + boundary([((-23.1, -13.3), (-17.5, -13.3)), ((-13.5, -13.3), (-7.9, -13.3))], colour=BEIGE, h=1.5),
+                  pads=[ds.building_pad(ce, cn, 0, E_XS, E_YS), ds.building_pad(-15.4, cn, 0, E_XS, E_YS)],
+                  strips=[((-25, -17.5), (25, -17.5), 7.5, ds.ROAD), ((-17.5, -13.5), (-13.5, -13.5), 0.6, ds.ROAD * 1.6)],
+                  tracks=[[(25, -15.2), (3, -15.0), (2.2, -11)]] if stage < 2 else [])
+    sc.props = ds.building(ce, cn, 0, E_XS, E_YS, seed=51, **st)
+    sc.props += ds.building(-15.4, cn, 0, E_XS, E_YS, slabs=2, walls=(1, 1), parapet=True, mumty=True, finish=BEIGE, seed=52)
+    sc.props += [ds.model_tree(-12, -21.5, 7.5, seed=50), ds.model_tree(9, -21.8, 6.5, seed=51), ds.model_tree(16, 4, 7, seed=52),
+                 M("covered_car", -15.5, -15.6, yaw=91, solid=True), M("covered_car", 12.5, -19.5, yaw=-88, solid=True),
+                 M("shrub_02", 12, -8, scale=0.7), M("shrub_02", 18, 10, scale=0.6), M("tree_stump_01", 14, -2)]
+    sc.rocks = [(15, 0, 5, 25)]  # rubble on the empty plot next door
+    sc.boxes.append(ds.Box(-1.0 + 2.25, -13.3, 4.5, 0.08, 1.9, 0, np.array([44.0, 46, 48])))  # steel gate (open leaf)
+    if stage == 0:
+        sc.piles = [ds.Pile(4.6, -10.6, 2.0, 1.4, 10, 1.15, ds.SAND, seed=53, texture="sand_01"),
+                    ds.Pile(-4.4, -11.2, 1.7, 1.2, -5, 0.9, ds.STONE, seed=54, texture="gravel_stones")]
+        sc.boxes += [ds.brick_stack(-1.2, -10.4, 90, 2.0, 1.0, 1.1), ds.brick_stack(5.9, -8.4, 90, 2.0, 1.0, 1.0)]
+        sc.props += [ds.concrete_mixer(1.8, -9.2, 70), ds.rebar_bundle(0.8, -12.3, 0, L=5.2)] + ds.cement_stack(-6.3, -9.4, 90, rows=2, cols=2, layers=4)
+        sc.props += [ds.worker(-6.0, -6.4, 90), ds.worker(2.2, -6.9, 80, vest=(198, 222, 48)), ds.worker(2.6, -10.0, 200, helmet=(240, 240, 236))]
+    if stage == 1:
+        sc.piles = [ds.Pile(4.4, -10.6, 2.3, 1.6, 10, 1.25, ds.SAND, seed=55, texture="sand_01")]
+        sc.boxes += [ds.brick_stack(-1.2, -10.4, 90, 2.0, 1.0, 1.1), ds.brick_stack(-4.4, -11.0, 0, 2.2, 1.0, 1.0)]
+        sc.props += [ds.concrete_mixer(1.8, -9.2, 70)] + ds.cement_stack(-6.3, -9.4, 90, rows=2, cols=2, layers=3)
+        sc.props += [on(ds.worker(-3.0, 2.0, 30), 3.2), on(ds.worker(3.4, -4.6, 200, vest=(198, 222, 48)), 3.2),
+                     ds.worker(5.9, -9.5, 130, helmet=(240, 240, 236))]
+    if stage == 2:
+        sc.piles = [ds.Pile(4.4, -10.8, 1.8, 1.3, 10, 0.8, ds.SAND, seed=56, texture="sand_01")]
+        sc.boxes += [ds.brick_stack(-4.4, -11.0, 0, 2.2, 1.0, 0.6)]
+        sc.props += [on(ds.worker(-2.0, -8.3, 0), 3.4), ds.worker(1.0, -10.0, 160, vest=(198, 222, 48))]
+    return sc
+
+
+def measures_house(stage, sc):
+    ce, cn = E_C
+    x0, x1 = ce - 6.3, ce + 6.3
+    y0, y1 = cn - 8.0, cn + 8.0
+    z = lambda e, n: float(sc.height(np.array([e]), np.array([n]))[0])
+    plinth = [(x0 - 0.2, y0 - 0.2), (x1 + 0.2, y0 - 0.2), (x1 + 0.2, y1 + 0.2), (x0 - 0.2, y1 + 0.2)]
+    out = []
+    if stage == 0:
+        fl = z(x0 + 0.5, y0 + 0.5)
+        out += [("area", "Covered area, ground floor (plinth)", np.array(plinth), "plane", 2),
+                ("distance", "Column grid C1-C2 along the front", np.array([(x0, y0 - 0.16, fl + 1.2), (x0 + 4.2, y0 - 0.16, fl + 1.2)]), None, 3),
+                ("volume", "Sand for brickwork", sc.piles[0].polygon(1.3), "plane", 4),
+                ("volume", "Crush (bajri) for first-floor slab", sc.piles[1].polygon(1.3), "plane", 5)]
+    if stage == 1:
+        fl = z(x0 + 0.4, y0 + 0.4)
+        out += [("distance", "Ground-floor storey height (floor to slab top)", np.array([(x0 - 0.15, y0 - 0.16, fl), (x0 - 0.15, y0 - 0.16, fl + 3.2)]), None, 2),
+                ("area", "First-floor slab cast", np.array([(x0 - 0.15, y0 - 0.15), (x1 + 0.15, y0 - 0.15), (x1 + 0.15, y1 + 0.15), (x0 - 0.15, y1 + 0.15)]), "plane", 3),
+                ("volume", "Sand for brickwork", sc.piles[0].polygon(1.3), "plane", 4)]
+    if stage == 2:
+        g = z(x1 + 0.9, y0 - 1.0)
+        fl = z(x1 - 0.3, y0 + 0.3)
+        out += [("distance", "Building height (ground to parapet top)", np.array([(x1 + 0.2, y0 - 0.22, g), (x1 + 0.2, y0 - 0.22, fl + 6.4 + 1.0)]), None, 2),
+                ("distance", "Front setback (boundary wall to plinth)", np.array([(3.0, -13.18, z(3.0, -12.9)), (3.0, y0 - 0.2, z(3.0, y0 - 0.5))]), None, 3),
+                ("area", "Roof slab", np.array([(x0 - 0.15, y0 - 0.15), (x1 + 0.15, y0 - 0.15), (x1 + 0.15, y1 + 0.15), (x0 - 0.15, y1 + 0.15)]), "plane", 4)]
+    return out
+
+
+# --------------------------------------------------------------------------- site F: row of 5-marla houses
+
+F_XS, F_YS = [0, 3.6, 7.2], [0, 3.7, 7.4, 11.0]
+F_PLOTS = [-15.2, -7.6, 0.0, 7.6, 15.2]
+F_STAGES = [
+    [dict(slabs=2, walls=(1, 1), parapet=True, mumty=True, finish=BEIGE), dict(slabs=2, walls=(1, 1), parapet=True, mumty=True),
+     dict(slabs=1, col_up=1.0, walls=(1.0,), deck=True, props_in=(2,)), dict(slabs=0, col_up=0.7, walls=(0.25,)), None],
+    [dict(slabs=2, walls=(1, 1), parapet=True, mumty=True, finish=BEIGE), dict(slabs=2, walls=(1, 1), parapet=True, mumty=True, scaffold=True),
+     dict(slabs=2, walls=(1.0, 0.7), props_in=(2,)), dict(slabs=0, col_up=1.0, walls=(0.7,), deck=True, props_in=(1,)),
+     dict(slabs=0, col_up=0.2)],
+]
+
+
+def scene_row(stage):
+    walk = [(-22, -9.4), (22, -9.4), (23.5, 0), (22, 8.4), (-22, 8.4), (-23.5, 0), (-22, -10.2), (0, -10.2), (0, -6.5), (-1.5, -3.5),
+            (-1.5, 3.0), (1.5, 3.0), (1.5, -6.8), (7.6, -7.0), (6.1, -3.5), (6.1, 3.0), (9.1, 3.0), (9.1, -6.8), (15.2, -7.0),
+            (15.2, 3.0), (17.5, -10.2), (22, -10.2)]
+    plots = [-15.2, -7.6, 0.0, 7.6] + ([15.2] if stage else [])
+    sc = ds.Scene(extent=(-27, 27, -18, 12), path=walk, seed=600, slope=(0.002, 0.004), grass=0.2,
+                  pads=[ds.building_pad(e, 0, 0, F_XS, F_YS) for e in plots],
+                  strips=[((-27, -13.4), (27, -13.4), 8.0, ds.ROAD), ((-27, 8.6), (27, 8.6), 3.6, ds.TRACK * 0.95)],
+                  boxes=boundary([((-19, 6.0), (19, 6.0))], h=2.1)
+                  + boundary([((e - 3.8, -7.9), (e - 3.8, -5.8)) for e in F_PLOTS + [19.0]], colour=OFF_WHITE, h=1.2)
+                  + boundary([((-19, -7.9), (-17.0, -7.9)), ((-13.4, -7.9), (-9.4, -7.9)), ((-5.8, -7.9), (-1.8, -7.9))], colour=OFF_WHITE, h=1.2))
+    for e, kw in zip(F_PLOTS, F_STAGES[stage]):
+        if kw:
+            sc.props += ds.building(e, 0, 0, F_XS, F_YS, door_bay=0, partitions=False, seed=int(60 + e), **kw)
+    sc.props += [ds.model_tree(-20, -18.2, 7, seed=60), ds.model_tree(-4, -18.5, 6.5, seed=61), ds.model_tree(13, -18.0, 7.5, seed=62),
+                 M("covered_car", -11.8, -11.2, yaw=88, solid=True), M("covered_car", -16.0, -12.0, yaw=-91, solid=True),
+                 M("shrub_02", -21, 3, scale=0.6), M("Barrel_01", 21, 6.6)]
+    sc.piles = [ds.Pile(4.0, -10.9, 2.1, 1.3, 0, 1.1, ds.SAND, seed=63, texture="sand_01"),
+                ds.Pile(11.2, -11.0, 1.6, 1.1, 0, 0.85 if stage == 0 else 0.5, ds.STONE, seed=64, texture="gravel_stones")]
+    sc.boxes += [ds.brick_stack(10.0, -8.8, 0, 2.2, 1.0, 1.1), ds.brick_stack(15.2, -9.0, 0, 2.2, 1.0, 1.0 if stage == 0 else 0.5)]
+    sc.props += [ds.concrete_mixer(6.2, -8.6, 180), ds.worker(8.4, -6.2, 100), ds.worker(-0.5, -6.4, 70, vest=(198, 222, 48))]
+    sc.props += ds.cement_stack(13.1, -9.0, 0, rows=2, cols=2, layers=3)
+    if stage == 0:
+        sc.props += [ds.peg(e, n) for e, n in ((11.6, -5.5), (18.8, -5.5), (18.8, 5.5), (11.6, 5.5))]
+    else:
+        sc.props += [ds.rebar_bundle(-3.5, -11.0, 0, L=5.5), on(ds.worker(0.8, 2.2, 200, helmet=(240, 240, 236)), 3.2)]
+    return sc
+
+
+def measures_row(stage, sc):
+    z = lambda e, n: float(sc.height(np.array([e]), np.array([n]))[0])
+    out = [("area", "Covered area, House 3 (5 marla)", np.array([(-3.8, -5.7), (3.8, -5.7), (3.8, 5.7), (-3.8, 5.7)]), "plane", 2),
+           ("volume", "Sand on the verge (House 3/4 contractor)", sc.piles[0].polygon(1.3), "plane", 3)]
+    if stage == 1:
+        g, fl = z(-4.3, -6.4), z(-7.6, -5.4)
+        out += [("distance", "House 2 height (lawn to parapet top)", np.array([(-11.0, -5.92, g), (-11.0, -5.92, fl + 6.4 + 1.0)]), None, 4),
+                ("distance", "Plot frontage, House 5", np.array([(11.4, -7.75, z(11.4, -7.75)), (19.0, -7.75, z(19.0, -7.75))]), None, 5)]
+    return out
+
+
+# --------------------------------------------------------------------------- site G: G+3 commercial frame
+
+G_XS, G_YS = [0, 6, 12, 18], [0, 5.5, 11, 16.5, 22]
+G_C = (0.0, 2.0)  # front face at n = -9.0
+G_FH = 3.6
+G_STAGES = [dict(slabs=2, col_up=1.0, walls=(0.35,), deck=True, props_in=(2, 3), fh=G_FH, plinth=0.6),
+            dict(slabs=4, walls=(0.9, 1.0, 0.6), props_in=(4,), scaffold=True, fh=G_FH, plinth=0.6)]
+
+
+def hoarding(p0, p1, h=2.4, colour=(58, 92, 142)):
+    """Corrugated steel site hoarding on posts."""
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    L = float(np.linalg.norm(p1 - p0))
+    yaw = math.degrees(math.atan2(p1[1] - p0[1], p1[0] - p0[0]))
+    c = (p0 + p1) / 2
+    ribs = lambda a, face: np.where((a[:, 0] / 0.12) % 1 < 0.35, 0.82, 1.0)
+    return ds.Prop(c[0], c[1], yaw, [("box", (0, 0, h / 2), ds.I3, (L, 0.04, h), colour, {"pattern": ribs, "texture": ("painted_metal_shutter", 0.7)})],
+                   solid=True, grime=False)
+
+
+def scene_plaza(stage):
+    ce, cn = G_C
+    kw = G_STAGES[stage]
+    x0, x1, y0, y1 = -9.0, 9.0, cn - 11.0, cn + 11.0
+    walk = [(-24, -17.5), (24, -17.5), (13.5, -14.0), (12.0, -11.8), (12.0, 15.8), (-12.0, 15.8), (-12.0, -11.8), (3.0, -12.0),
+            (3.0, -6.0), (-6.0, -6.0), (-6.0, 8.0), (0.0, 10.0), (6.0, 8.0), (6.0, -4.0), (0.0, 2.0), (-3.0, 9.5)]
+    up = 2 * G_FH + 1.4 if stage == 0 else 4 * G_FH + 1.4
+    walk += [(-7.5, 12.0, up), (-7.5, -7.6, up), (7.6, -7.6, up), (7.6, 11.8, up), (-2.0, 11.8, up), (-2.0, -4.0, up),
+             (3.0, -4.0, up), (3.0, 9.0, up), (-6.0, 12.5, up), (-6.0, 14.0), (-12.5, 14.5), (-12.5, -13.0), (2.0, -14.0), (2.0, -17.0), (-22, -17.0)]
+    sc = ds.Scene(extent=(-27, 27, -24, 19), path=walk, seed=700, slope=(0.001, -0.002), grass=0.05,
+                  pads=[ds.building_pad(ce, cn, 0, G_XS, G_YS, plinth=0.6)],
+                  strips=[((-27, -20.5), (27, -20.5), 9.0, ds.ROAD), ((-27, -15.0), (27, -15.0), 2.2, ds.PCC * 0.85)],
+                  tracks=[[(10, -16), (7, -13.5), (5, -11.5)]])
+    sc.props = ds.building(ce, cn, 0, G_XS, G_YS, partitions=False, door_bay=1, seed=71, **kw)
+    sc.props += [hoarding((-15, -13.0), (-1.0, -13.0)), hoarding((7.0, -13.0), (15, -13.0)), hoarding((15, -13.0), (15, 17.5)),
+                 hoarding((-15, -13.0), (-15, 17.5)), hoarding((-15, 17.5), (15, 17.5))]
+    sc.props += [ds.model_tree(-21, -22.5, 8, seed=70), ds.model_tree(18, -23.0, 7.5, seed=71),
+                 M("covered_car", -19.5, -18.8, yaw=0, solid=True), M("utility_box_02", 16.5, -14.8, yaw=0)]
+    sc.piles = [ds.Pile(-11.5, -9.0, 2.2, 1.8, 15, 1.4, ds.SAND, seed=73, texture="sand_01"),
+                ds.Pile(11.8, -8.4, 2.0, 1.7, -10, 1.3 if stage == 0 else 0.9, ds.STONE, seed=74, texture="gravel_stones")]
+    sc.boxes = [ds.brick_stack(-11.8, 4.0, 90, 2.4, 1.2, 1.2), ds.brick_stack(-11.8, 8.0, 90, 2.4, 1.2, 0.8)]
+    sc.props += ds.cement_stack(11.9, 10.5, 90, rows=2, cols=3, layers=5)
+    sc.props += [ds.rebar_bundle(12.0, 3.0, 90, L=6.0), ds.rebar_bundle(12.6, 3.2, 92, L=6.0)]
+    if stage == 0:
+        sc.props += [ds.transit_mixer(5.0, -16.0, 180), ds.concrete_mixer(-11.4, -3.5, 90),
+                     on(ds.worker(-3.0, -2.0, 40), 2 * G_FH), on(ds.worker(4.5, 5.0, 220, vest=(198, 222, 48)), 2 * G_FH),
+                     ds.worker(3.0, -11.5, 90, helmet=(240, 240, 236)), ds.worker(-10.5, -5.0, 10)]
+    else:
+        sc.props += [ds.dump_truck(5.0, -16.5, 180, cab=(36, 92, 160), loaded=False), ds.concrete_mixer(-11.4, -3.5, 90),
+                     on(ds.worker(-4.0, 1.0, 140), 4 * G_FH), on(ds.worker(2.0, -5.0, 300, vest=(198, 222, 48)), 2 * G_FH),
+                     ds.worker(-10.5, -5.0, 10)]
+    return sc
+
+
+def measures_plaza(stage, sc):
+    ce, cn = G_C
+    z = lambda e, n: float(sc.height(np.array([e]), np.array([n]))[0])
+    x0, y0 = ce - 9.0, cn - 11.0
+    fl = z(x0 + 0.5, y0 + 0.5)
+    out = [("area", "Floor plate (slab edge)", np.array([(-9.15, y0 - 0.15), (9.15, y0 - 0.15), (9.15, cn + 11.15), (-9.15, cn + 11.15)]), "plane", 2),
+           ("distance", "Column grid A1-A2", np.array([(x0, y0 - 0.16, fl + 1.5), (x0 + 6.0, y0 - 0.16, fl + 1.5)]), None, 3),
+           ("distance", "Typical storey height (1st to 2nd floor)", np.array([(x0 - 0.15, y0 - 0.16, fl + G_FH), (x0 - 0.15, y0 - 0.16, fl + 2 * G_FH)]), None, 4),
+           ("volume", "Sand stock", sc.piles[0].polygon(1.3), "plane", 5),
+           ("volume", "Crush (bajri) stock", sc.piles[1].polygon(1.3), "plane", 6)]
+    return out
+
+
 SITES = [
     dict(key="block", name="FAST Lahore – New Academic Block (foundation)", lat=31.48042, lon=74.30486),
     dict(key="trench", name="Raiwind Road Housing – Block C sewer line", lat=31.39247, lon=74.24113),
     dict(key="yard", name="Bund Road aggregate yard", lat=31.53318, lon=74.28794),
     dict(key="borrow", name="Ring Road borrow pit – Section 4", lat=31.44612, lon=74.42086),
+    dict(key="house", name="DHA Phase 6 – Plot 214, double-storey house", lat=31.46931, lon=74.45192),
+    dict(key="row", name="Bahria Orchard – Street 9 row houses", lat=31.36088, lon=74.18342),
+    dict(key="plaza", name="Gulberg III – G+3 commercial plaza", lat=31.51203, lon=74.34598),
 ]
 
 
@@ -323,6 +546,44 @@ class Command(BaseCommand):
                                                   ("area", "Disturbed area", poly, "plane", 4)], [users["reviewer"]])
         self.failed_scan(sites["borrow"], users["survey.assist"])
         self.paused_upload(sites["borrow"], users["survey.assist"])
+
+        # E: double-storey house, three visits
+        for i, (when, title, note) in enumerate([
+            (at(2026, 11, 12, 10, 25), "Ground-floor columns, first-floor slab shuttering",
+             "Columns cast. Deck shuttered and reinforcement tied; pour planned Saturday. Brickwork started."),
+            (at(2026, 11, 26, 11, 40), "First-floor slab poured, columns rising",
+             "Slab cured 10 days, props still in. First-floor columns at 60%. Ground-floor brickwork complete."),
+            (at(2026, 12, 9, 10, 5), "Grey structure complete",
+             "Roof slab, parapet and stair room done. Scaffolding up for front plaster."),
+        ]):
+            sc = scene_house(i)
+            scan, cap = self.process(sites["house"], users["operator"], sc, when, title, note, "iPhone 15 Pro",
+                                     seed=5000 + i, yaw=[118, -35, 72][i], dens=0.6)
+            self.measure(scan, cap, sites["house"], measures_house(i, sc), [users["site.manager"], users["reviewer"]])
+
+        # F: row houses, two visits
+        for i, (when, title, note) in enumerate([
+            (at(2026, 11, 18, 15, 10), "Street 9 progress survey (houses 1-5)",
+             "House 1 handed over. House 2 grey structure. House 3 second slab shuttered. House 4 columns. Plot 5 marked out."),
+            (at(2026, 12, 4, 9, 35), "Street 9 progress survey (houses 1-5)",
+             "House 3 second slab poured. House 4 first slab shuttered. Plot 5 plinth and column stubs."),
+        ]):
+            sc = scene_row(i)
+            scan, cap = self.process(sites["row"], users["survey.assist"], sc, when, title, note, "iPhone 14 Pro",
+                                     seed=6000 + i, yaw=[-150, 20][i], dens=0.55)
+            self.measure(scan, cap, sites["row"], measures_row(i, sc), [users["reviewer"]])
+
+        # G: commercial frame, two visits (ground walk plus the top slab)
+        for i, (when, title, note) in enumerate([
+            (at(2026, 11, 19, 9, 0), "Second-floor slab, third-floor deck shuttered",
+             "Two slabs cast. Third-floor deck shuttered, pour with ready-mix on 21 Nov. Scan includes the 2nd-floor slab."),
+            (at(2026, 12, 7, 14, 50), "Frame topped out (roof slab cast)",
+             "Roof slab cast, props still under it. Brick infill to 2nd floor. Scan includes the roof."),
+        ]):
+            sc = scene_plaza(i)
+            scan, cap = self.process(sites["plaza"], users["operator"], sc, when, title, note, "iPhone 15 Pro Max",
+                                     seed=7000 + i, yaw=[45, -100][i], dens=0.4)
+            self.measure(scan, cap, sites["plaza"], measures_plaza(i, sc), [users["site.manager"]])
         self.stdout.write(self.style.SUCCESS("Simulated site data ready."))
 
     # ------------------------------------------------------------------ setup
@@ -351,16 +612,16 @@ class Command(BaseCommand):
             site, _ = Site.objects.update_or_create(name=d["name"], defaults={
                 "owner": users["admin"], "centre_lat": d["lat"], "centre_lon": d["lon"]})
             site.members.add(users["operator"], users["reviewer"], users["survey.assist"])
-            if d["key"] in ("block", "yard"):
+            if d["key"] in ("block", "yard", "house", "plaza"):
                 site.members.add(users["site.manager"])
             out[d["key"]] = site
         return out
 
     # ------------------------------------------------------------------ capture -> real pipeline
-    def process(self, site, user, scene, when, title, notes, device, seed, yaw):
+    def process(self, site, user, scene, when, title, notes, device, seed, yaw, dens=1.0):
         self.stdout.write(f"{site.name}: {title} ...")
         cap = ds.capture(scene, site.centre_lat, site.centre_lon, when, title, NOTE + notes, f"{device} (simulated)", seed, yaw,
-                         density=self.density)
+                         density=self.density * dens)
         scan = Scan.objects.create(site=site, captured_by=user, title=title, notes=NOTE + notes,
                                    device_model=f"{device} (simulated)", captured_at=when, status=Scan.QUEUED)
         name = f"session_{when:%Y%m%d_%H%M}.zip"
@@ -407,8 +668,12 @@ class Command(BaseCommand):
         _, dem, meta = load_dem(scan)
         base = ProcessingJob.objects.filter(scan=scan).order_by("-id").first().finished_at
         for i, (kind, label, en, ref, hours) in enumerate(specs):
-            xy = self.world_to_scan(scan, cap, site, en)
-            z = np.array([self.dem_z(dem, meta, x, y) for x, y in xy])
+            en = np.asarray(en, float)
+            xy = self.world_to_scan(scan, cap, site, en[:, :2])
+            if en.shape[1] == 3:  # points picked on walls / columns: heights taken from the cloud, not the ground grid
+                z = en[:, 2] - cap.start[2]
+            else:
+                z = np.array([self.dem_z(dem, meta, x, y) for x, y in xy])
             pts = np.column_stack([xy, z])
             if np.isnan(z).any():
                 self.stdout.write(self.style.WARNING(f"  skipped '{label}': point outside scan coverage"))

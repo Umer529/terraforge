@@ -446,8 +446,8 @@ def _finish(rng, pts, base, nrm, mult=None, tex_uv=None, texture=None):
     if mult is not None:
         col *= np.asarray(mult, float).reshape(len(pts), -1)
     if texture is not None:
-        name, strength = texture
-        t = tex(name, tex_uv[0], tex_uv[1])
+        name, strength = texture[:2]
+        t = tex(name, tex_uv[0], tex_uv[1]) * (texture[2] if len(texture) > 2 else 1.0)
         if strength == "photo":
             col = t * (col / np.asarray(base, float).clip(1)) if mult is not None else t.copy()
         else:
@@ -554,8 +554,10 @@ class Prop:
     mud: float = 0.0  # height (m) of dried mud splashed up from the ground (machines, trucks)
     grime: bool = False  # weathered paint texture on every part without its own texture
     two_sided: bool = False  # thin or porous (tape, foliage): seen from both sides by the scanner
+    dz: float = 0.0  # height above the ground (people on a slab, roof)
 
     def sample(self, rng, density, z0):
+        z0 = z0 + self.dz
         R0, o = Rz(self.yaw), np.array([self.ce, self.cn, z0])
         pts, cols, nrms = [], [], []
         for pr in self.prims:
@@ -906,6 +908,274 @@ def rebar_starters(ce, cn, yaw, n=3, spacing=0.45, h=0.9):
     return Prop(ce, cn, yaw, prims, dens=8, solid=False)
 
 
+# --------------------------------------------------------------------------- buildings (RCC frame + brick infill)
+
+RCC = np.array([168, 166, 158.0])
+PLY = np.array([156, 112, 70.0])
+BAMBOO = np.array([168, 140, 90.0])
+PROP_STEEL = np.array([118, 112, 104.0])
+REBAR = [122, 74, 50]
+DOOR = [92, 62, 42]
+CONC_TX = ("dirty_concrete", 0.7)
+BRICK_TX = ("red_bricks_02", "photo", np.array([1.34, 1.12, 0.98]))  # sunlit Punjab brick in a phone photo
+FINISH_TX = ("dirty_concrete", 0.28)
+
+
+def _window(w, h):
+    """Glazed window / door leaf: light frame, mullion, sky reflection in the glass."""
+    def pat(a, face):
+        frame = (np.abs(a[:, 0]) > w / 2 - 0.06) | (np.abs(a[:, 2]) > h / 2 - 0.06) | (np.abs(a[:, 0]) < 0.03)
+        refl = 1 + 1.2 * np.clip((a[:, 2] / h + 0.5), 0, 1)
+        glass = np.column_stack([refl, refl * 1.05, refl * 1.1])
+        return np.where(frame[:, None], [4.2, 3.4, 3.0], glass)
+    return pat
+
+
+def _plywood(a, face):
+    """Shuttering plywood sheets (1.22 x 2.44 m), each a slightly different shade, with dark joints."""
+    u, v = a[:, 0] + 100, a[:, 1] + 100
+    i, j = np.floor(u / 2.44), np.floor(v / 1.22)
+    h = np.sin(i * 12.9898 + j * 78.233) * 43758.5453
+    tint = 0.82 + 0.3 * (h - np.floor(h))
+    joint = ((u / 2.44) % 1 < 0.01) | ((v / 1.22) % 1 < 0.02)
+    mult = np.where(joint, 0.5, tint)
+    if face == "+z":  # reinforcement mesh tied on the deck before the pour
+        mesh = ((u / 0.15) % 1 < 0.1) | ((v / 0.15) % 1 < 0.1)
+        return np.where(mesh[:, None], np.array([[0.62, 0.48, 0.42]]), mult[:, None] * np.ones(3))
+    return mult
+
+
+def _soffit(a, face):
+    """Undersides of slabs and beams: lit by light bounced off the floor below, not left black."""
+    return np.full(len(a), 1.9 if face == "-z" else 1.0)
+
+
+def _wall_pieces(L, H, openings, built):
+    """Rectangles (s0, s1, h0, h1) of a wall with openings (centre, width, sill, head), up to the built height."""
+    pieces, s = [], 0.0
+    for c, w, sill, head in sorted(openings):
+        a, b = c - w / 2, c + w / 2
+        if a > s:
+            pieces.append((s, a, 0.0, H))
+        if sill > 0:
+            pieces.append((a, b, 0.0, sill))
+        if head < H:
+            pieces.append((a, b, head, H))
+        s = b
+    if s < L:
+        pieces.append((s, L, 0.0, H))
+    hb = built * H
+    return [(s0, s1, h0, min(h1, hb)) for s0, s1, h0, h1 in pieces if min(h1, hb) - h0 > 0.03 and s1 - s0 > 0.03]
+
+
+def _wall(prims, p0, p1, w0, H, thick, built, openings, colour, texture, glazed=False):
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    d = p1 - p0
+    L = float(np.linalg.norm(d))
+    t = d / L
+    R = Rz(math.degrees(math.atan2(t[1], t[0])))
+    for s0, s1, h0, h1 in _wall_pieces(L, H, openings, built):
+        c = p0 + t * (s0 + s1) / 2
+        prims.append(("box", (c[0], c[1], w0 + (h0 + h1) / 2), R, (s1 - s0, thick, h1 - h0), colour,
+                      {"texture": texture, "skip": ("-z",) if h0 == 0 else ()}))
+    if glazed and built >= 1:
+        for c, w, sill, head in openings:
+            q = p0 + t * c
+            leaf = GLASS if sill > 0 else DOOR
+            prims.append(("box", (q[0], q[1], w0 + (sill + head) / 2), R, (w, 0.05, head - sill), leaf,
+                          {"pattern": _window(w, head - sill) if sill > 0 else None, "skip": ("-z", "+z")}))
+
+
+def _bars(prims, x, y, z, h, cs=0.3):
+    for du in (-1, 1):
+        for dv in (-1, 1):
+            u, v = x + du * (cs / 2 - 0.05), y + dv * (cs / 2 - 0.05)
+            prims.append(("cyl", (u, v, z), (u + 0.02 * du, v + 0.02 * dv, z + h), 0.011, REBAR, {"caps": False, "dens": 5}))
+
+
+def building(ce, cn, yaw, xs, ys, slabs=1, fh=3.2, col_up=0.0, walls=(), parapet=False, deck=False, props_in=(),
+             finish=None, mumty=False, door_bay=0, partitions=True, scaffold=False, seed=0, plinth=0.45):
+    """Pakistani RCC-frame building on a plinth: columns on grid lines xs (across) x ys (deep), beams, slabs,
+    brick infill walls with window and door openings, built up to a stage:
+      slabs     number of floor slabs cast        col_up  next storey's columns (0-1 of the height)
+      walls     built share of brickwork per storey  deck  next slab shuttered (plywood + mesh), not poured
+      props_in  storeys still propped under their slab   finish  plaster colour of a finished house
+    Its floor is a terrain pad (building_pad), so the plinth is part of the ground surface."""
+    rng = np.random.default_rng(seed)
+    xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    xs, ys = xs - (xs[0] + xs[-1]) / 2, ys - (ys[0] + ys[-1]) / 2
+    x0, x1, y0, y1 = xs[0], xs[-1], ys[0], ys[-1]
+    Lx, Ly = x1 - x0, y1 - y0
+    cs, bd, st, bw = 0.3, 0.45, 0.15, 0.23
+    if finish is not None:
+        conc = wcol = np.asarray(finish, float)
+        ctx = wtx = FINISH_TX
+    else:
+        conc, ctx, wcol, wtx = RCC, CONC_TX, BRICK, BRICK_TX
+    P = [("box", (0, 0, -plinth / 2), I3, (Lx + 0.4, Ly + 0.4, plinth), wcol, {"skip": ("-z", "+z"), "texture": wtx})]
+    for k in range(1, slabs + 1):
+        b, t = (k - 1) * fh, k * fh
+        if finish is not None:  # finished house: only the outside shows (perimeter columns, roof slab)
+            for x in xs:
+                for y in ys:
+                    if x in (x0, x1) or y in (y0, y1):
+                        P.append(("box", (x, y, (b + t) / 2), I3, (cs, cs, t - b), conc, {"texture": ctx, "skip": ("-z", "+z")}))
+            if k == slabs:
+                P.append(("box", (0, 0, t - st / 2), I3, (Lx + 0.3, Ly + 0.3, st), conc, {"texture": ctx, "skip": ("-z",)}))
+            for y in (y0, y1):  # floor band
+                P.append(("box", (0, y, t - 0.2), I3, (Lx + 0.3, 0.35, 0.4), conc, {"texture": ctx, "skip": ("+z",)}))
+            for x in (x0, x1):
+                P.append(("box", (x, 0, t - 0.2), I3, (0.35, Ly + 0.3, 0.4), conc, {"texture": ctx, "skip": ("+z",)}))
+            continue
+        for x in xs:
+            for y in ys:
+                P.append(("box", (x, y, (b + t - st) / 2), I3, (cs, cs, t - st - b), conc, {"texture": ctx, "skip": ("-z", "+z")}))
+        for y in ys:
+            P.append(("box", (0, y, t - (bd + st) / 2), I3, (Lx, bw, bd - st), conc, {"texture": ctx, "skip": ("+z",), "pattern": _soffit}))
+        for x in xs:
+            P.append(("box", (x, 0, t - (bd + st) / 2), I3, (bw, Ly, bd - st), conc, {"texture": ctx, "skip": ("+z",), "pattern": _soffit}))
+        P.append(("box", (0, 0, t - st / 2), I3, (Lx + 0.3, Ly + 0.3, st), conc, {"texture": ctx, "skip": (), "pattern": _soffit}))
+    top = slabs * fh
+    # brick infill, storey by storey
+    for k, built in enumerate(walls, start=1):
+        if built <= 0:
+            continue
+        b, H = (k - 1) * fh, fh - bd
+        jitter = lambda: 1.0 if built >= 1 else float(np.clip(built + rng.uniform(-0.15, 0.15), 0.05, 1))
+        for ya, front in ((y0, True), (y1, False)):
+            for i in range(len(xs) - 1):
+                a, c = xs[i] + cs / 2, xs[i + 1] - cs / 2
+                L = c - a
+                if front and k == 1 and i == door_bay:
+                    ops = [(L / 2, min(1.4, L - 0.6), 0.0, 2.2)]
+                else:
+                    ops = [(L / 2, min(1.8, 0.45 * L), 0.9, 2.1)] if L > 2.2 else []
+                _wall(P, (a, ya), (c, ya), b, H, bw, jitter(), ops, wcol, wtx, finish is not None)
+        for xa in (x0, x1):
+            for i in range(len(ys) - 1):
+                a, c = ys[i] + cs / 2, ys[i + 1] - cs / 2
+                L = c - a
+                ops = [(L / 2, min(1.5, 0.4 * L), 0.9, 2.1)] if (i % 2 == 0 and L > 2.2) else []
+                _wall(P, (xa, a), (xa, c), b, H, bw, jitter(), ops, wcol, wtx, finish is not None)
+        if partitions and finish is None:
+            for x in xs[1:-1]:
+                for i in range(len(ys) - 1):
+                    a, c = ys[i] + cs / 2, ys[i + 1] - cs / 2
+                    L = c - a
+                    _wall(P, (x, a), (x, c), b, H, 0.115, jitter(), [(min(0.75, L / 2), 0.9, 0.0, 2.1)], wcol, wtx)
+    # next storey: columns rising (bars sticking out) or starter bars
+    if col_up > 0:
+        hcol = col_up * (fh - st)
+        for x in xs:
+            for y in ys:
+                P.append(("box", (x, y, top + hcol / 2), I3, (cs, cs, hcol), conc, {"texture": ctx, "skip": ("-z",)}))
+                _bars(P, x, y, top + hcol, 0.8 if col_up < 1 else 0.5)
+    elif slabs and not parapet:
+        for x in xs:
+            for y in ys:
+                _bars(P, x, y, top, 0.9)
+    if deck:  # next slab shuttered: plywood deck, mesh on top
+        t = top + fh
+        P.append(("box", (0, 0, t - st - 0.01), I3, (Lx + 0.3, Ly + 0.3, 0.02), PLY, {"skip": (), "pattern": _plywood,
+                                                                                         "texture": ("dirty_concrete", 0.3)}))
+        for x0e, sgn in ((x0, -1), (x1, 1)):  # edge forms
+            P.append(("box", (x0e + sgn * 0.16, 0, t - st / 2), I3, (0.02, Ly + 0.34, st + 0.05), PLY, {"pattern": _plywood}))
+        for y0e, sgn in ((y0, -1), (y1, 1)):
+            P.append(("box", (0, y0e + sgn * 0.16, t - st / 2), I3, (Lx + 0.34, 0.02, st + 0.05), PLY, {"pattern": _plywood}))
+    for k in props_in:  # steel props under a fresh slab / deck
+        b, t = (k - 1) * fh, k * fh - st - 0.02
+        for u in np.arange(x0 + 0.6, x1, 1.2):
+            for v in np.arange(y0 + 0.6, y1, 1.2):
+                du, dv = rng.normal(0, 0.08, 2)
+                P.append(("cyl", (u + du, v + dv, b), (u + du, v + dv, t), 0.024, PROP_STEEL,
+                          {"caps": False, "texture": ("rusty_painted_metal", 0.6), "dens": 2}))
+    if parapet:
+        for p0, p1 in (((x0 - 0.1, y0 - 0.1), (x1 + 0.1, y0 - 0.1)), ((x1 + 0.1, y0 - 0.1), (x1 + 0.1, y1 + 0.1)),
+                       ((x1 + 0.1, y1 + 0.1), (x0 - 0.1, y1 + 0.1)), ((x0 - 0.1, y1 + 0.1), (x0 - 0.1, y0 - 0.1))):
+            _wall(P, p0, p1, top, 1.0, 0.115, 1.0, [], wcol, wtx)
+    if mumty:  # stair room on the roof
+        mx0, mx1, my0, my1 = x0, xs[1], ys[-2], y1
+        hm = 2.75
+        _wall(P, (mx0, my0), (mx1, my0), top, hm, bw, 1.0, [((mx1 - mx0) / 2, 1.0, 0.0, 2.1)], wcol, wtx, finish is not None)
+        _wall(P, (mx0, my1), (mx1, my1), top, hm, bw, 1.0, [], wcol, wtx)
+        _wall(P, (mx0, my0), (mx0, my1), top, hm, bw, 1.0, [], wcol, wtx)
+        _wall(P, (mx1, my0), (mx1, my1), top, hm, bw, 1.0, [], wcol, wtx)
+        P.append(("box", ((mx0 + mx1) / 2, (my0 + my1) / 2, top + hm + 0.075), I3, (mx1 - mx0 + 0.4, my1 - my0 + 0.4, 0.15),
+                  conc, {"texture": ctx, "skip": ()}))
+    out = [Prop(ce, cn, yaw, P, dens=0.6, solid=False)]
+    if scaffold:  # bamboo scaffolding with plank lifts along the front
+        S = []
+        H = top + (1.2 if parapet else 1.6) + col_up * fh
+        node = lambda t, th: np.where((t / 0.45) % 1 < 0.06, 0.72, 1.0)
+        us = np.arange(x0 - 0.6, x1 + 0.7, 1.8)
+        for off in (0.45, 1.35):
+            for u in us:
+                S.append(("cyl", (u, y0 - off, -plinth), (u + rng.normal(0, 0.04), y0 - off, H), 0.035, BAMBOO,
+                          {"caps": False, "pattern": node}))
+            for h in np.arange(1.7, H, 1.7):
+                S.append(("cyl", (x0 - 0.7, y0 - off, h), (x1 + 0.7, y0 - off, h + rng.normal(0, 0.03)), 0.03, BAMBOO,
+                          {"caps": False, "pattern": node}))
+        for h in np.arange(1.7, H, 1.7):
+            S.append(("box", (0, y0 - 0.9, h + 0.05), I3, (Lx + 1.2, 0.45, 0.04), PLY * 0.85, {"skip": (), "pattern": _plywood}))
+        out.append(Prop(ce, cn, yaw, S, dens=1.6, solid=False, two_sided=True))
+    return out
+
+
+def building_pad(ce, cn, yaw, xs, ys, plinth=0.45):
+    """Raised plinth / ground floor of a building, as part of the terrain."""
+    return Box(ce, cn, xs[-1] - xs[0] + 0.4, ys[-1] - ys[0] + 0.4, plinth, yaw, CONCRETE)
+
+
+def concrete_mixer(ce, cn, yaw):
+    """Towable 1-bag concrete mixer (the usual 'mixer machine' on house sites)."""
+    orange = [210, 104, 38]
+    prims = [("box", (0, 0, 0.5), I3, (1.7, 0.7, 0.1), DARK, {}),
+             ("cyl", (-0.2, 0, 0.75), (0.35, 0, 1.2), 0.46, orange, {}),
+             ("cyl", (0.35, 0, 1.2), (0.6, 0, 1.42), 0.3, orange, {"caps": False}),
+             ("cyl", (-0.35, 0, 0.55), (-0.2, 0, 0.75), 0.25, orange, {}),
+             ("box", (-0.75, 0, 0.82), I3, (0.55, 0.62, 0.55), [52, 86, 140], {}),
+             ("cyl", (1.0, 0, 0.12), (0.85, 0, 0.5), 0.04, DARK, {}),
+             ("cyl", (-1.2, 0, 0.5), (-0.85, 0, 0.5), 0.03, DARK, {})]
+    prims += _wheel(-0.1, 0.48, 0.3, 0.16, 1) + _wheel(-0.1, -0.48, 0.3, 0.16, -1)
+    return Prop(ce, cn, yaw, prims, dens=1.5, mud=0.5, grime=True)
+
+
+def rebar_bundle(ce, cn, yaw, n=16, L=6.0):
+    """Bundle of 12 mm steel bars on timber sleepers."""
+    prims = [("box", (u, 0, 0.05), I3, (0.15, 0.9, 0.1), [116, 98, 80], {}) for u in (-2.2, 0, 2.2)]
+    for i in range(n):
+        v, z = (i % 8 - 3.5) * 0.06, 0.11 + (i // 8) * 0.025
+        prims.append(("cyl", (-L / 2, v, z), (L / 2, v + rng_off(i), z), 0.009, REBAR, {"caps": False}))
+    return Prop(ce, cn, yaw, prims, dens=5, solid=False)
+
+
+def rng_off(i):
+    return 0.02 * math.sin(i * 7.1)
+
+
+def brick_stack(ce, cn, yaw, length=2.2, width=1.1, height=1.0):
+    return Box(ce, cn, length, width, height, yaw, BRICK)
+
+
+def transit_mixer(ce, cn, yaw):
+    """Ready-mix concrete truck: cab, chassis and a tilted drum."""
+    white, drum = np.array([214, 214, 208.0]), np.array([196, 196, 190.0])
+    cab_size = (1.6, 2.3, 1.5)
+    stripe = lambda t, th: np.where((((th / (2 * math.pi) * 6 + t / 1.2) % 1) < 0.12)[:, None], [[1.0, 0.32, 0.3]], [[1.0, 1, 1]])
+    prims = [("box", (3.0, 0, 1.9), I3, cab_size, white, {"pattern": _cab_pattern(cab_size), "top": white}),
+             ("box", (3.85, 0, 0.75), I3, (0.2, 2.4, 0.35), [60, 60, 62], {}),
+             ("box", (0.0, 0.42, 0.95), I3, (7.4, 0.18, 0.3), DARK, {}),
+             ("box", (0.0, -0.42, 0.95), I3, (7.4, 0.18, 0.3), DARK, {}),
+             ("cyl", (-3.3, 0, 1.65), (-0.2, 0, 2.45), 1.12, drum, {"pattern": stripe, "caps": False}),
+             ("cyl", (-0.2, 0, 2.45), (1.5, 0, 2.6), 0.85, drum, {"pattern": stripe}),
+             ("cyl", (-3.3, 0, 1.65), (-3.8, 0, 1.75), 0.6, drum, {}),
+             ("box", (-3.85, 0, 1.6), I3, (0.6, 0.6, 0.12), [70, 70, 72], {}),
+             ("box", (1.8, 1.1, 1.45), I3, (0.6, 0.3, 0.6), [140, 140, 140], {})]
+    for u in (2.65, -1.0, -2.3):
+        prims += _wheel(u, 1.0, 0.52, 0.32, 1) + _wheel(u, -1.0, 0.52, 0.32, -1)
+    return Prop(ce, cn, yaw, prims, mud=0.8, grime=True)
+
+
 def brick_pattern(a, face):
     # running-bond stacked bricks: per-brick tint, darker gaps
     u, w = a[:, 0] + 50, a[:, 2] + 50
@@ -929,11 +1199,20 @@ def container_pattern(a, face):
 # --------------------------------------------------------------------------- capture
 
 def resample(waypoints, step):
-    w = np.asarray(waypoints, float)
-    seg = np.hypot(*np.diff(w, axis=0).T)
+    w = np.asarray([tuple(p)[:2] for p in waypoints], float)
+    seg = np.hypot(*np.diff(w[:, :2], axis=0).T)
     s = np.concatenate([[0], np.cumsum(seg)])
     t = np.arange(0, s[-1], step)
     return np.column_stack([np.interp(t, s, w[:, 0]), np.interp(t, s, w[:, 1])]), float(s[-1])
+
+
+def walk_heights(waypoints, step):
+    """Phone height above the local surface along the walk: waypoints may be (e, n, h); default 1.4 m (hand-held)."""
+    w = [tuple(p) + ((1.4,) if len(p) == 2 else ()) for p in waypoints]
+    w = np.asarray(w, float)
+    seg = np.hypot(*np.diff(w[:, :2], axis=0).T)
+    s = np.concatenate([[0], np.cumsum(seg)])
+    return np.interp(np.arange(0, s[-1], step), s, w[:, 2])
 
 
 @dataclass
@@ -947,15 +1226,33 @@ class Capture:
     points: int
 
 
+def _walk_dist(walk, wh, walk_z, q, qz):
+    """Distance from points to the phone along the walk. Ground points (qz None) count the phone's height above
+    the local surface; object points count height differences beyond 6 m (the sensor tilts up and down)."""
+    best = np.full(len(q), np.inf)
+    for part in (wh < 1.6, wh >= 1.6):  # hand-held at ground level / up on a slab or roof
+        if not part.any():
+            continue
+        d, i = cKDTree(walk[part]).query(q, workers=-1)
+        if qz is None:
+            d = np.hypot(d, wh[part][i] - 1.4)
+        else:
+            d = np.hypot(d, np.clip(np.abs(qz - walk_z[part][i]) - 6.0, 0, None))
+        best = np.minimum(best, d)
+    return best
+
+
 def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg, density=780, lidar_range=5.6,
             max_points=None):
     rng = np.random.default_rng(seed)
     walk, length = resample(scene.path, 0.25)
+    wh = walk_heights(scene.path, 0.25)
+    walk_z = scene.height(walk[:, 0], walk[:, 1]) + wh
     # candidate surface samples over the site
     emin, emax, nmin, nmax = scene.extent
     m = int((emax - emin) * (nmax - nmin) * density * 1.15)
     e, n = rng.uniform(emin, emax, m), rng.uniform(nmin, nmax, m)
-    dist, _ = cKDTree(walk).query(np.column_stack([e, n]), workers=-1)
+    dist = _walk_dist(walk, wh, walk_z, np.column_stack([e, n]), None)
     keep = rng.random(m) < np.clip((lidar_range - dist) / 1.8, 0, 1)
     e, n = e[keep], n[keep]
     z, parts = scene.height(e, n, parts=True)
@@ -969,8 +1266,8 @@ def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg
     if len(opts):
         # the phone only records surfaces that face it at some point along the walk
         cams, _ = resample(scene.path, 1.5)
-        cams3 = np.column_stack([cams, scene.height(cams[:, 0], cams[:, 1]) + 1.4])
-        _, nearc = cKDTree(cams).query(opts[:, :2], k=min(10, len(cams)), workers=-1)
+        cams3 = np.column_stack([cams, scene.height(cams[:, 0], cams[:, 1]) + walk_heights(scene.path, 1.5)])
+        _, nearc = cKDTree(cams3).query(opts, k=min(10, len(cams)), workers=-1)
         facing = np.zeros(len(opts), bool)
         for j in range(nearc.shape[1]):
             v = cams3[nearc[:, j]] - opts
@@ -991,7 +1288,7 @@ def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg
         xyz, rgb = xyz[~hidden], rgb[~hidden]
     n_ground = len(xyz)
     if len(opts):
-        od, _ = cKDTree(walk).query(opts[:, :2], workers=-1)
+        od = _walk_dist(walk, wh, walk_z, opts[:, :2], opts[:, 2])
         ok = rng.random(len(opts)) < np.clip((lidar_range + 2 - od) / 2.0, 0, 1)
         xyz, rgb = np.vstack([xyz, opts[ok]]), np.vstack([rgb, ocol[ok]])
 
@@ -1014,7 +1311,7 @@ def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg
 
     # camera path: one fix per ~1 m of walking, phone 1.4 m above the ground
     fixes_en, _ = resample(scene.path, 1.0)
-    cz = scene.height(fixes_en[:, 0], fixes_en[:, 1]) + 1.4
+    cz = scene.height(fixes_en[:, 0], fixes_en[:, 1]) + walk_heights(scene.path, 1.0)
     start = (float(fixes_en[0, 0]), float(fixes_en[0, 1]), float(cz[0]))
     yaw = math.radians(yaw_deg)
     c, s = math.cos(yaw), math.sin(yaw)
@@ -1096,7 +1393,10 @@ def light(scene, xyz, n_ground, rng, cell=0.12):
     mean = uniform_filter(H, size=int(1.4 / cell))
     lower = np.clip((mean[iy, ix] - xyz[:, 2]) / 0.8, 0, 1)
     ao = 1 - 0.28 * lower
-    return shadow * np.where(obj, 1 - 0.12 * lower, ao)
+    val = shadow * np.where(obj, 1 - 0.12 * lower, ao)
+    # under a slab the phone's auto-exposure brightens the frame: indoor surfaces are not left black
+    covered = H[iy, ix] - xyz[:, 2] > 1.5
+    return np.where(covered, np.maximum(val, 0.8), val)
 
 
 def write_ply(xyz, rgb):

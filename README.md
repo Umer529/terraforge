@@ -28,7 +28,7 @@ Accounts (password `terraforge`): **admin** (administrator), **operator** (field
 
 ### Simulated site history (`manage.py seed_site_data`)
 
-The iOS app has not yet run on a LiDAR iPhone, so the dashboard is filled with **simulated** captures (`core/demo_scenes.py`). Each one is written in the app's exact package format (manifest, GPS fixes with camera poses, ARKit y-up `mesh.ply`) with realistic phone effects: ~5.6 m LiDAR range along a ~100-160 m walk, few returns from water, flying-pixel outliers and 1-2 m drifting GPS error. The packages are then processed by the **real worker pipeline**, so every DEM, GeoTIFF, point cloud, saved measurement and comparison is computed by our code. All of them are labelled "(simulated)" in the device model and notes.
+The iOS app has not yet run on a LiDAR iPhone, so the dashboard is filled with **simulated** captures (`core/demo_scenes.py`). Each one is written in the app's exact package format (manifest, GPS fixes with camera poses, ARKit y-up `mesh.ply`) with realistic phone effects: ~5.6 m LiDAR range along a 100-400 m walk (on building sites also over slabs and roofs), few returns from water, flying-pixel outliers and 1-2 m drifting GPS error. The packages are then processed by the **real worker pipeline**, so every DEM, GeoTIFF, point cloud, saved measurement and comparison is computed by our code. All of them are labelled "(simulated)" in the device model and notes.
 
 | Site | Scans | What it shows |
 |---|---|---|
@@ -36,6 +36,11 @@ The iOS app has not yet run on a LiDAR iPhone, so the dashboard is filled with *
 | Raiwind Road Housing - Block C sewer line | 21 Nov, 29 Nov | trench, spoil windrow, manholes, pipes; partly backfilled |
 | Bund Road aggregate yard | 10 Nov, 24 Nov, 6 Dec | stockpile inventory (sand, crush, brick bats), loader moving |
 | Ring Road borrow pit - Section 4 | 25 Nov, 2 Dec, 9 Dec | ponded water; a **failed** scan (tracking lost, 64 points) and an **upload paused** at 4 of 8 chunks |
+| DHA Phase 6 - Plot 214, double-storey house | 12 Nov, 26 Nov, 9 Dec | ground-floor columns with the first slab shuttered, slab poured with props and columns rising, grey structure complete (roof, parapet, stair room, bamboo scaffolding); finished house next door |
+| Bahria Orchard - Street 9 row houses | 18 Nov, 4 Dec | five 5-marla houses at different stages, from a finished house to a marked-out plot |
+| Gulberg III - G+3 commercial plaza | 19 Nov, 7 Dec | RCC frame with steel props, plywood deck and slab reinforcement, brick infill, scaffolding, ready-mix truck; the operator also walks the top slab |
+
+Buildings are generated as Pakistani RCC frames (columns, beams, slabs, brick infill with window and door openings, props, plywood shuttering, starter bars). For walls and columns the measurement points carry their own height, as when they are picked in the 3D viewer, so storey and building heights are measured directly. Measured vs true: building height 7.80 vs 7.85 m, storey height 3.60 m, column grids 4.20 and 6.00 m, small sand and crush heaps within about 0.1 m³.
 
 Scenes include detailed props (excavators, dump trucks, a wheel loader, workers, warning tape, setting-out pegs, rebar), soil layers in cut faces, baked sun shadows and ambient occlusion; solid objects hide the ground beneath them, as on a real scan. Only surfaces the phone could see from the walking path are captured, and exposure and white balance drift slightly along the walk, as they do with a real phone camera.
 
