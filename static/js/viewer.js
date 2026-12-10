@@ -11,6 +11,82 @@ function rampColor(t) {
   return RAMP[i].map((c, k) => c * (1 - f) + RAMP[i + 1][k] * f);
 }
 
+// Scanner colours are sRGB bytes; three.js works in linear light and converts back on output.
+const SRGB_TO_LINEAR = new Float32Array(256).map((_, i) => {
+  const c = i / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+});
+function linearColours(u8, out = new Float32Array(u8.length)) {
+  for (let i = 0; i < u8.length; i++) out[i] = SRGB_TO_LINEAR[u8[i]];
+  return out;
+}
+
+// Points sized in metres (so a close-up stays solid) but never smaller than the slider's pixel size.
+function pointMaterial(px, worldSize, tint) {
+  return new THREE.ShaderMaterial({
+    vertexColors: !tint,
+    uniforms: {
+      uSize: { value: px }, uWorld: { value: worldSize }, uScale: { value: 500 },
+      uTint: { value: new THREE.Color(tint || 0xffffff) },
+    },
+    vertexShader: `
+      uniform float uSize, uWorld, uScale;
+      uniform vec3 uTint;
+      varying vec3 vColor;
+      varying float vPx;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+        vPx = clamp(max(uSize, uWorld * uScale / -mv.z), 1.0, 40.0);
+        gl_PointSize = vPx;
+        #ifdef USE_COLOR
+          vColor = color;
+        #else
+          vColor = uTint;
+        #endif
+      }`,
+    fragmentShader: `
+      varying vec3 vColor;
+      varying float vPx;
+      void main() {
+        if (vPx > 3.0 && length(gl_PointCoord - 0.5) > 0.5) discard;
+        gl_FragColor = vec4(vColor, 1.0);
+        #include <colorspace_fragment>
+      }`,
+  });
+}
+
+// Eye-dome lighting (as in CloudCompare / Potree): darkens pixels that have nearer neighbours,
+// which outlines edges and gives the point cloud depth without needing normals.
+const EDL_SHADER = {
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tColor, tDepth;
+    uniform vec2 uTexel;
+    uniform float uNear, uFar, uStrength, uRadius;
+    varying vec2 vUv;
+    float logDepth(float d) {
+      float z = d * 2.0 - 1.0;
+      return log2(2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear)));
+    }
+    void main() {
+      vec4 c = texture2D(tColor, vUv);
+      float d0 = texture2D(tDepth, vUv).x;
+      float shade = 1.0;
+      if (d0 < 1.0) {
+        float l0 = logDepth(d0), sum = 0.0;
+        for (int i = 0; i < 8; i++) {
+          float a = float(i) * 0.7853982;
+          float dn = texture2D(tDepth, vUv + vec2(cos(a), sin(a)) * uRadius * uTexel).x;
+          if (dn < 1.0) sum += max(0.0, l0 - logDepth(dn));
+        }
+        shade = exp(-sum / 8.0 * 300.0 * uStrength);
+      }
+      gl_FragColor = vec4(c.rgb * shade, 1.0);
+      #include <colorspace_fragment>
+    }`,
+};
+
 export class CloudViewer {
   constructor(el) {
     this.el = el;
@@ -27,6 +103,17 @@ export class CloudViewer {
     this.overlay = new THREE.Group();
     this.scene.add(this.overlay);
     this.pointSize = 2;
+    this.edl = true;
+    this.rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthTexture: new THREE.DepthTexture(1, 1) });
+    this.edlMat = new THREE.ShaderMaterial({
+      ...EDL_SHADER,
+      uniforms: { tColor: { value: this.rt.texture }, tDepth: { value: this.rt.depthTexture }, uTexel: { value: new THREE.Vector2() },
+        uNear: { value: 0.1 }, uFar: { value: 1000 }, uStrength: { value: 0.55 }, uRadius: { value: 1.5 } },
+      depthTest: false, depthWrite: false,
+    });
+    this.quadScene = new THREE.Scene();
+    this.quadScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.edlMat));
+    this.quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.extent = 10;
     this.onPick = null;
 
@@ -45,8 +132,12 @@ export class CloudViewer {
     const w = this.el.clientWidth, h = this.el.clientHeight;
     if (!w || !h) return;
     this.renderer.setSize(w, h);
+    const pr = this.renderer.getPixelRatio();
+    this.rt.setSize(Math.round(w * pr), Math.round(h * pr));
+    this.edlMat.uniforms.uTexel.value.set(1 / (w * pr), 1 / (h * pr));
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.updateScale();
     this.render();
   }
 
@@ -54,8 +145,37 @@ export class CloudViewer {
     if (this.pending) return;
     this.pending = requestAnimationFrame(() => {
       this.pending = null;
-      this.renderer.render(this.scene, this.camera);
+      const r = this.renderer;
+      if (!this.edl) {
+        r.setRenderTarget(null);
+        r.render(this.scene, this.camera);
+        return;
+      }
+      this.overlay.visible = false;
+      r.setRenderTarget(this.rt);
+      r.render(this.scene, this.camera);
+      this.overlay.visible = true;
+      r.setRenderTarget(null);
+      this.edlMat.uniforms.uNear.value = this.camera.near;
+      this.edlMat.uniforms.uFar.value = this.camera.far;
+      r.render(this.quadScene, this.quadCam);
+      // measurement markers drawn on top, unshaded
+      r.autoClear = false;
+      r.render(this.overlay, this.camera);
+      r.autoClear = true;
     });
+  }
+
+  // pixels per metre at 1 m distance, for world-sized points
+  updateScale() {
+    const h = this.renderer.domElement.height;
+    const scale = h / (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2));
+    this.clouds.forEach((c) => (c.material.uniforms.uScale.value = scale));
+  }
+
+  setEDL(on) {
+    this.edl = on;
+    this.render();
   }
 
   // url -> binary file: N*3 float32 xyz followed by N*3 uint8 rgb
@@ -68,11 +188,13 @@ export class CloudViewer {
     const rgb = new Uint8Array(buf, n * 12, n * 3);
     const geom = new THREE.BufferGeometry();
     geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    geom.setAttribute("color", new THREE.BufferAttribute(rgb, 3, true));
-    geom.userData.rgb = rgb.slice(); // the attribute shares rgb's buffer, so keep a copy
-    const mat = new THREE.PointsMaterial({ size: this.pointSize, sizeAttenuation: false, vertexColors: !tint });
-    if (tint) mat.color = new THREE.Color(tint);
-    const pts = new THREE.Points(geom, mat);
+    geom.setAttribute("color", new THREE.BufferAttribute(linearColours(rgb), 3));
+    geom.userData.rgb = rgb.slice();
+    // typical point spacing (m) from the footprint, so neighbouring points just touch when zoomed in
+    geom.computeBoundingBox();
+    const bb = geom.boundingBox, area = Math.max((bb.max.x - bb.min.x) * (bb.max.y - bb.min.y) * 0.6, 1);
+    const spacing = Math.min(Math.sqrt(area / Math.max(n, 1)) * 1.25, 0.2);
+    const pts = new THREE.Points(geom, pointMaterial(this.pointSize, spacing, tint));
     if (matrix) {
       const m = new THREE.Matrix4();
       m.set(...matrix.flat());
@@ -81,6 +203,7 @@ export class CloudViewer {
     this.scene.add(pts);
     this.clouds.push(pts);
     if (this.clouds.length === 1) this.fit(pts);
+    this.updateScale();
     this.render();
     return { points: n, object: pts };
   }
@@ -121,7 +244,7 @@ export class CloudViewer {
     this.extent = Math.max(s.x, s.y, 1);
     this.camera.position.set(c.x - this.extent * 0.15, c.y - this.extent * 0.85, c.z + this.extent * 0.6);
     this.controls.target.copy(c);
-    this.camera.near = this.extent / 2000;
+    this.camera.near = this.extent / 1000;
     this.camera.far = this.extent * 20;
     this.camera.updateProjectionMatrix();
     this.controls.update();
@@ -129,7 +252,7 @@ export class CloudViewer {
 
   setPointSize(px) {
     this.pointSize = px;
-    this.clouds.forEach((c) => (c.material.size = px));
+    this.clouds.forEach((c) => (c.material.uniforms.uSize.value = px));
     this.render();
   }
 
@@ -144,7 +267,7 @@ export class CloudViewer {
       if (!c.material.vertexColors) continue;
       const attr = c.geometry.getAttribute("color");
       if (mode === "rgb") {
-        attr.array.set(c.geometry.userData.rgb);
+        linearColours(c.geometry.userData.rgb, attr.array);
       } else {
         const p = c.geometry.getAttribute("position").array;
         let lo = Infinity, hi = -Infinity;
@@ -154,7 +277,7 @@ export class CloudViewer {
           const col = rampColor((p[i + 2] - lo) / (hi - lo || 1));
           out[j] = col[0]; out[j + 1] = col[1]; out[j + 2] = col[2];
         }
-        attr.array.set(out);
+        linearColours(out, attr.array);
       }
       attr.needsUpdate = true;
     }

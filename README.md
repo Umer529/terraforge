@@ -37,7 +37,11 @@ The iOS app has not yet run on a LiDAR iPhone, so the dashboard is filled with *
 | Bund Road aggregate yard | 10 Nov, 24 Nov, 6 Dec | stockpile inventory (sand, crush, brick bats), loader moving |
 | Ring Road borrow pit - Section 4 | 25 Nov, 2 Dec, 9 Dec | ponded water; a **failed** scan (tracking lost, 64 points) and an **upload paused** at 4 of 8 chunks |
 
-True vs measured (examples): sand stock 110.4 vs 110.7 m³, crush 60.8 vs 61.8 m³. Known limitation: on flat yards with moving equipment the ICP alignment between visits can be off by ~0.5 m (visible as red/blue edges on piles); fixing that (masking changed areas, ground control points) is FYP-II work.
+Scenes include detailed props (excavators, dump trucks, a wheel loader, workers, warning tape, trees, setting-out pegs, rebar), soil layers in cut faces, baked sun shadows and ambient occlusion; solid objects hide the ground beneath them, as on a real scan.
+
+True vs measured (examples): sand stock 110.4 vs 110.7 m³, crush 60.8 vs 61.7 m³, open sewer trench ≈59 vs 62.3 m³; the Academic Block excavation measures 559 m³ and the first-to-last comparison gives a net change of 541 m³ (3% lower). Comparisons use the lowest point per grid cell (a bare-earth-like surface that ignores tree canopy) and a median height shift in the alignment, so large real changes do not bias it. Known limitation: on flat yards with moving equipment the horizontal ICP alignment can be off by ~0.5 m (red/blue edges on piles); fixing that (masking changed areas, ground control points) is FYP-II work.
+
+The 3D viewer uses eye-dome lighting (depth-edge shading, as in CloudCompare / Potree) and points sized in metres so close-ups stay solid.
 
 `python manage.py seed_site_data --reset` deletes all scans first.
 
@@ -70,7 +74,7 @@ This is suitable for a short demo only: the free service sleeps when idle and it
    .venv\Scripts\python tools\phone_upload.py sample_data\scan_lidar_photos.zip
    ```
    The worker log shows "Fused 89 photos with LiDAR"; the scan opens as a photo-coloured 3D model (*Textured model* in the viewer). Grey areas are surfaces no photo saw.
-6. **Compare** (1 min) — upload `scan_day2.zip`, open Compare, choose day 1 → day 2. The two captures have different start points and headings; ICP aligns them and the cut is **≈ 10.7 m³ against a true 10.45 m³**.
+6. **Compare** (1 min) — upload `scan_day2.zip`, open Compare, choose day 1 → day 2. The two captures have different start points and headings; ICP aligns them and the net change is **≈ −10.5 m³ against a true 10.45 m³** (cut 11.0, fill 0.5).
 7. **Roles** — log in as `operator` (can upload) vs `reviewer` (no Upload menu); `admin` gets *Users & sites* (Django admin).
 8. **iOS code** — open `ios/TerraForge/CaptureController.swift` and `APIClient.swift` and walk through the capture and upload code.
 

@@ -18,10 +18,11 @@ import zipfile
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.ndimage import uniform_filter
 from scipy.spatial import cKDTree
 
 EARTH_R = 6378137.0
-SUN = np.array([-0.45, -0.55, 0.70])
+SUN = np.array([-0.50, -0.62, 0.60])  # late-morning sun from the south-west, ~37 deg high
 SUN = SUN / np.linalg.norm(SUN)
 
 # material colours (RGB) - Lahore alluvial soils and site materials
@@ -39,6 +40,9 @@ BRICK = np.array([156, 78, 56.0])
 WATER = np.array([84, 98, 92.0])
 ROAD = np.array([84, 82, 80.0])
 BACKFILL = np.array([122, 104, 82.0])
+STRATA_D = np.array([0.0, 0.22, 0.42, 1.0, 1.25, 1.8, 2.05, 9.0])
+STRATA_C = np.array([[104, 86, 64], [104, 86, 64], [152, 124, 92], [150, 122, 90], [176, 154, 114], [172, 150, 110],
+                     [122, 106, 88], [118, 102, 86]], float)
 
 
 # --------------------------------------------------------------------------- primitives
@@ -123,9 +127,10 @@ class Pit:
         dep = self.depth * np.clip(d / max(self.depth * self.batter, 1e-6), 0, 1)
         if self.ramp:
             rv, rw, rl = self.ramp
-            in_ramp = (np.abs(v - rv) < rw / 2) & (u > self.length / 2 - rl) & (u < self.length / 2 + 0.5)
-            ramp_dep = self.depth * np.clip((self.length / 2 - u) / rl, 0, 1)
-            dep = np.where(in_ramp, np.minimum(dep, ramp_dep), dep)
+            # ramp with battered sides (no vertical faces, which a walking LiDAR scan would leave as holes)
+            side = np.clip(np.abs(v - rv) - rw / 2, 0, None) / max(self.batter, 0.3)
+            ramp_dep = self.depth * np.clip((self.length / 2 - u) / rl, 0, 1) + side
+            dep = np.where(u < self.length / 2 + 0.5, np.minimum(dep, ramp_dep), dep)
         return np.where(d > 0, dep, 0.0)
 
     def corners(self, margin):
@@ -185,6 +190,8 @@ class Scene:
     grass: float = 0.35  # share of undisturbed ground with grass
     strips: list = field(default_factory=list)  # (p0, p1, width, colour) paved/road strips, colour only
     hollows: list = field(default_factory=list)  # Pile shapes dug out of the ground (borrow pits)
+    props: list = field(default_factory=list)  # detailed objects (Prop): machines, trees, workers, barriers ...
+    rocks: list = field(default_factory=list)  # (ce, cn, radius, count) clusters of loose stones / clods
 
     def __post_init__(self):
         self.g_long = Waves(self.seed, 0.06, (8, 40))
@@ -223,8 +230,8 @@ class Scene:
         windrow = np.zeros(np.shape(e))
         if tr:
             d, t = seg_dist(e, n, tr["p0"], tr["p1"])
-            dug = (t <= tr["dug"]) & (d < tr["width"] / 2 + 0.15)
-            wall = np.clip((tr["width"] / 2 + 0.15 - d) / 0.15, 0, 1)
+            dug = (t <= tr["dug"]) & (d < tr["width"] / 2 + 0.35)
+            wall = np.clip((tr["width"] / 2 + 0.35 - d) / 0.35, 0, 1) ** 0.6  # steep, slightly battered walls
             tdep = np.where(dug, tr["depth"] * wall, 0.0)
             back = dug & (t <= tr.get("backfilled", 0))
             tdep = np.where(back, -0.12 * wall, tdep)  # backfill mounded slightly above ground
@@ -264,12 +271,16 @@ class Scene:
         patch = self.c_patch(e, n)
         fine = self.c_fine(e, n)
         undisturbed = (parts["cut"] <= 0.02) & (parts["piles"] <= 0.02) & (parts["windrow"] <= 0.02)
-        grass_amt = np.clip((patch - (1 - 2 * self.grass)) * 1.6, 0, 1) * undisturbed
-        green = np.where((patch > 0.9)[:, None], GRASS, DRY_GRASS)
+        grass_amt = np.clip((patch - (1 - 2 * self.grass)) * 1.1 + 0.25 * fine, 0, 1) * undisturbed
+        grass_amt = grass_amt * (rng.random(len(e)) < 0.35 + 0.65 * grass_amt)  # tufts, bare soil between
+        green = np.where((patch > 0.9)[:, None], GRASS, DRY_GRASS) * (0.8 + 0.4 * rng.random((len(e), 1)))
         col = SOIL[None] * (1 - grass_amt[:, None]) + green * grass_amt[:, None]
-        # freshly excavated faces are darker and moister with depth
-        deep = np.clip(parts["cut"] / 1.5, 0, 1)[:, None]
-        col = np.where((parts["cut"] > 0.02)[:, None], SOIL_FRESH * (1 - 0.25 * deep) + SOIL * 0.25 * (1 - deep), col)
+        # excavated faces show the soil layers: dark topsoil, silty clay, sandy silt, moist clay at depth
+        d = parts["cut"] + 0.07 * fine
+        strata = np.column_stack([np.interp(d, STRATA_D, STRATA_C[:, k]) for k in range(3)])
+        col = np.where((parts["cut"] > 0.02)[:, None], strata, col)
+        speck = rng.random(len(e))
+        col = col * np.where(speck < 0.025, 0.72, np.where(speck > 0.985, 1.18, 1.0))[:, None]  # pebbles, clods
         tr = self.track_depth(e, n)
         col = np.where((tr > 0.01)[:, None], TRACK, col)
         for p0, p1, width, scol in self.strips:
@@ -296,41 +307,50 @@ class Scene:
         nrm = np.column_stack([-gx, -gy, np.ones_like(gx)])
         nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
         shade = 0.52 + 0.55 * np.clip(nrm @ SUN, 0, 1)
+        # bucket-teeth scrape marks down steep cut faces
+        steep = (parts["cut"] > 0.05) & (nrm[:, 2] < 0.9)
+        shade = shade * np.where(steep, 1 + 0.07 * np.sin((e * 0.71 + n * 0.71) * 2 * math.pi / 0.42), 1.0)
         shade = np.where(parts["water"], 0.9, shade)
         col = col * shade[:, None] * (1 + 0.06 * patch[:, None] + 0.05 * fine[:, None])
         return np.clip(col + rng.normal(0, 6, col.shape), 0, 255)
 
     # ---- solid objects
     def object_points(self, rng, density=900):
-        pts, cols = [], []
+        """Points on objects, their colours, and a mask of points on solid objects (which hide the ground)."""
+        pts, cols, solid = [], [], []
+        for prop in self.props:
+            z0 = float(self.height(np.array([prop.ce]), np.array([prop.cn]))[0])
+            p, c = prop.sample(rng, density, z0)
+            pts.append(p)
+            cols.append(c)
+            solid.append(np.full(len(p), prop.solid))
+        for ce, cn, radius, count in self.rocks:
+            for _ in range(count):
+                a, r = rng.uniform(0, 2 * math.pi), radius * math.sqrt(rng.random())
+                re, rn = ce + r * math.cos(a), cn + r * math.sin(a)
+                z0 = float(self.height(np.array([re]), np.array([rn]))[0])
+                size = rng.uniform(0.06, 0.22)
+                tone = rng.choice([0, 1])
+                base = np.array([128, 122, 112.0]) if tone else SOIL_FRESH * 1.1
+                p, c = sample_ellipsoid(rng, np.array([re, rn, z0]), np.array([size, size * rng.uniform(0.7, 1.2), size * 0.6]),
+                                        base, density, upper_only=True, noise=0.15)
+                pts.append(p)
+                cols.append(c)
+                solid.append(np.zeros(len(p), bool))
         for b in self.boxes:
-            z0 = float(self.ground(np.array([b.ce]), np.array([b.cn]))[0])
-            c, s = math.cos(math.radians(b.ang)), math.sin(math.radians(b.ang))
-            faces = [  # (u range, v range, z range, normal in local frame)
-                ("top", None), ("+u", 1), ("-u", -1), ("+v", 1), ("-v", -1)]
-            for name, sign in faces:
-                if name == "top":
-                    m = int(b.length * b.width * density)
-                    u, v, w = rng.uniform(-b.length / 2, b.length / 2, m), rng.uniform(-b.width / 2, b.width / 2, m), np.full(m, b.height)
-                    nl = np.array([0, 0, 1.0])
-                    colour = b.roof if b.roof is not None else b.colour
-                elif name in ("+u", "-u"):
-                    m = int(b.width * b.height * density)
-                    u, v, w = np.full(m, sign * b.length / 2), rng.uniform(-b.width / 2, b.width / 2, m), rng.uniform(0, b.height, m)
-                    nl = np.array([sign, 0, 0.0])
-                    colour = b.colour
-                else:
-                    m = int(b.length * b.height * density)
-                    u, v, w = rng.uniform(-b.length / 2, b.length / 2, m), np.full(m, sign * b.width / 2), rng.uniform(0, b.height, m)
-                    nl = np.array([0, sign, 0.0])
-                    colour = b.colour
-                e, n = b.ce + c * u - s * v, b.cn + s * u + c * v
-                nw = np.array([c * nl[0] - s * nl[1], s * nl[0] + c * nl[1], nl[2]])
-                shade = 0.55 + 0.5 * max(0.0, float(nw @ SUN))
-                # corrugation stripes on container walls
-                stripe = 1 + 0.06 * np.sin((u + v) * 2 * math.pi / 0.3) if name != "top" else 1
-                pts.append(np.column_stack([e, n, z0 + w]))
-                cols.append(np.clip(colour * shade * np.reshape(stripe, (-1, 1)) + rng.normal(0, 5, (m, 3)), 0, 255))
+            z0 = float(self.height(np.array([b.ce]), np.array([b.cn]))[0])
+            R = Rz(b.ang)
+            if b.roof is not None:
+                pattern = container_pattern
+            elif np.allclose(b.colour, BRICK) or np.allclose(b.colour, BRICK * 0.92):
+                pattern = brick_pattern
+            else:
+                pattern = None
+            p, c = sample_box(rng, (b.ce, b.cn, z0 + b.height / 2), R, (b.length, b.width, b.height), b.colour, density,
+                              top=b.roof, pattern=pattern)
+            pts.append(p)
+            cols.append(c)
+            solid.append(np.ones(len(p), bool))
         for p in self.pipes:
             z0 = float(self.ground(np.array([p.ce]), np.array([p.cn]))[0])
             m = int(p.length * math.pi * p.radius * density * 1.3)
@@ -343,9 +363,315 @@ class Scene:
             shade = 0.55 + 0.45 * np.clip(0.7 * nz + 0.3 * np.cos(th), 0, 1)
             pts.append(np.column_stack([e, n, z0 + w]))
             cols.append(np.clip(PCC[None] * shade[:, None] + rng.normal(0, 5, (m, 3)), 0, 255))
+            solid.append(np.ones(m, bool))
         if not pts:
-            return np.zeros((0, 3)), np.zeros((0, 3))
+            return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, bool)
+        return np.vstack(pts), np.vstack(cols), np.concatenate(solid)
+
+
+# --------------------------------------------------------------------------- detailed props
+
+def _shade(nrm, rng):
+    lam = np.clip(nrm @ SUN, 0, 1)
+    sky = 0.5 + 0.5 * np.clip(nrm[:, 2], -1, 1)  # surfaces facing down get less sky light
+    return 0.32 + 0.22 * sky + 0.55 * lam + rng.normal(0, 0.015, len(lam))
+
+
+def _finish(rng, pts, base, nrm, mult=None):
+    col = np.broadcast_to(np.asarray(base, float), (len(pts), 3)).copy()
+    if mult is not None:
+        col *= np.asarray(mult, float).reshape(len(pts), -1)
+    col *= _shade(nrm, rng)[:, None]
+    return pts, np.clip(col + rng.normal(0, 4, col.shape), 0, 255)
+
+
+def sample_box(rng, centre, R, size, colour, density, top=None, skip=("-z",), pattern=None):
+    """Points on the faces of an oriented box. pattern(a, face) -> colour multiplier (n,) or (n,3)."""
+    centre, size = np.asarray(centre, float), np.asarray(size, float)
+    pts, cols = [], []
+    for k, ax in enumerate("xyz"):
+        for sgn in (1, -1):
+            face = ("+" if sgn > 0 else "-") + ax
+            if face in skip:
+                continue
+            i, j = [q for q in range(3) if q != k]
+            m = rng.poisson(size[i] * size[j] * density)
+            if m == 0:
+                continue
+            a = np.empty((m, 3))
+            a[:, k] = sgn * size[k] / 2
+            a[:, i] = rng.uniform(-size[i] / 2, size[i] / 2, m)
+            a[:, j] = rng.uniform(-size[j] / 2, size[j] / 2, m)
+            nrm = np.tile(R[:, k] * sgn, (m, 1))
+            base = top if (face == "+z" and top is not None) else colour
+            mult = pattern(a, face) if pattern else None
+            p, c = _finish(rng, centre + a @ R.T, base, nrm, mult)
+            pts.append(p)
+            cols.append(c)
+    if not pts:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+    return np.vstack(pts), np.vstack(cols)
+
+
+def sample_cylinder(rng, p0, p1, r, colour, density, caps=True, pattern=None):
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    d = p1 - p0
+    L = float(np.linalg.norm(d))
+    ax = d / L
+    e1 = np.cross(ax, [0, 0, 1.0] if abs(ax[2]) < 0.9 else [1.0, 0, 0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(ax, e1)
+    m = max(rng.poisson(2 * math.pi * r * L * density), 1)
+    t, th = rng.random(m), rng.uniform(0, 2 * math.pi, m)
+    radial = np.outer(np.cos(th), e1) + np.outer(np.sin(th), e2)
+    pts, nrm = p0 + np.outer(t * L, ax) + r * radial, radial
+    mult = pattern(t * L, th) if pattern else None
+    out = [_finish(rng, pts, colour, nrm, mult)]
+    if caps:
+        mc = rng.poisson(math.pi * r * r * density)
+        if mc:
+            rr, th = r * np.sqrt(rng.random(mc)), rng.uniform(0, 2 * math.pi, mc)
+            disc = np.outer(rr * np.cos(th), e1) + np.outer(rr * np.sin(th), e2)
+            out.append(_finish(rng, p1 + disc, np.asarray(colour) * 0.9, np.tile(ax, (mc, 1))))
+    return np.vstack([o[0] for o in out]), np.vstack([o[1] for o in out])
+
+
+def sample_ellipsoid(rng, c, radii, colour, density, noise=0.0, upper_only=False, jitter_col=0.0):
+    radii = np.asarray(radii, float)
+    p = (4 * math.pi * ((radii[0] * radii[1]) ** 1.6 + (radii[0] * radii[2]) ** 1.6 + (radii[1] * radii[2]) ** 1.6) / 3) ** (1 / 1.6)
+    m = max(rng.poisson(p * density * (0.5 if upper_only else 1)), 1)
+    u = rng.normal(size=(m, 3))
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    if upper_only:
+        u[:, 2] = np.abs(u[:, 2])
+    scale = 1 + noise * (rng.random(m) - 0.5) * 2
+    pts = np.asarray(c, float) + u * radii * scale[:, None]
+    nrm = u / radii
+    nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+    mult = 1 + jitter_col * rng.normal(size=(m, 1)) if jitter_col else None
+    return _finish(rng, pts, colour, nrm, mult)
+
+
+def Rz(a):
+    c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+
+
+def Ry(a):  # positive a lifts the +x end
+    c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+    return np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
+
+
+@dataclass
+class Prop:
+    """Object made of primitives in a local frame (u forward, v left, w up), placed on the surface."""
+    ce: float
+    cn: float
+    yaw: float
+    prims: list  # ("box", centre, R, size, colour, kw) | ("cyl", p0, p1, r, colour, kw) | ("ell", c, radii, colour, kw)
+    dens: float = 1.0  # density multiplier
+    solid: bool = True  # hides the ground beneath it from the scanner (machines); trees and people do not
+
+    def sample(self, rng, density, z0):
+        R0, o = Rz(self.yaw), np.array([self.ce, self.cn, z0])
+        pts, cols = [], []
+        for pr in self.prims:
+            kind, kw = pr[0], dict(pr[-1])
+            dn = density * self.dens * kw.pop("dens", 1.0)
+            if kind == "box":
+                _, c, R, size, colour, _ = pr
+                p, col = sample_box(rng, o + R0 @ np.asarray(c, float), R0 @ R, size, np.asarray(colour, float), dn, **kw)
+            elif kind == "cyl":
+                _, p0, p1, r, colour, _ = pr
+                p, col = sample_cylinder(rng, o + R0 @ np.asarray(p0, float), o + R0 @ np.asarray(p1, float), r,
+                                         np.asarray(colour, float), dn, **kw)
+            else:
+                _, c, radii, colour, _ = pr
+                p, col = sample_ellipsoid(rng, o + R0 @ np.asarray(c, float), radii, np.asarray(colour, float), dn, **kw)
+            pts.append(p)
+            cols.append(col)
         return np.vstack(pts), np.vstack(cols)
+
+
+I3 = np.eye(3)
+YELLOW = [224, 168, 30]
+DARK = [46, 46, 48]
+GLASS = [44, 58, 66]
+STEEL = [150, 152, 156]
+CHROME = [196, 198, 202]
+TYRE = [32, 32, 33]
+
+
+def _stripes(period, axis, lo=0.82):
+    return lambda a, face: np.where((a[:, axis] / period) % 1 < 0.5, 1.0, lo)
+
+
+def excavator(ce, cn, yaw, swing=0.0, boom=38.0, arm=-62.0, bucket=-105.0):
+    """Tracked excavator (~20 t class), generic yellow livery."""
+    Rs = Rz(swing)
+    S = lambda v: Rs @ np.asarray(v, float)
+    prims = [
+        ("box", (0, 1.15, 0.42), I3, (4.3, 0.62, 0.84), DARK, {"pattern": _stripes(0.19, 0, 0.7)}),
+        ("box", (0, -1.15, 0.42), I3, (4.3, 0.62, 0.84), DARK, {"pattern": _stripes(0.19, 0, 0.7)}),
+        ("box", (0, 0, 0.75), I3, (2.4, 1.7, 0.5), DARK, {}),
+        ("cyl", (0, 0, 1.0), (0, 0, 1.15), 0.75, DARK, {}),
+        ("box", S((-0.35, 0, 1.65)), Rs, (3.2, 2.5, 0.95), YELLOW, {}),
+        ("box", S((-2.05, 0, 1.6)), Rs, (0.55, 2.5, 1.05), np.array(YELLOW) * 0.9, {}),
+        ("box", S((-1.05, -0.45, 2.25)), Rs, (1.7, 1.45, 0.25), YELLOW, {}),
+        ("box", S((0.75, 0.72, 2.75)), Rs, (1.05, 0.95, 1.25), GLASS, {"top": YELLOW,
+                                                                       "pattern": lambda a, f: np.where(np.abs(a[:, 2]) > 0.5, 2.6, 1.0)}),
+        ("cyl", S((-1.3, -0.9, 2.35)), S((-1.3, -0.9, 3.0)), 0.06, DARK, {}),
+    ]
+    pivot = S((1.05, -0.3, 1.9))
+    d1 = S((math.cos(math.radians(boom)), 0, math.sin(math.radians(boom))))
+    tip1 = pivot + d1 * 5.2
+    prims.append(("box", pivot + d1 * 2.6, Rs @ Ry(boom), (5.2, 0.5, 0.62), YELLOW, {}))
+    prims.append(("cyl", S((1.2, -0.3, 1.25)), pivot + d1 * 2.4 - S((0, 0, 0.35)), 0.09, CHROME, {}))
+    d2 = S((math.cos(math.radians(arm)), 0, math.sin(math.radians(arm))))
+    tip2 = tip1 + d2 * 2.9
+    prims.append(("box", tip1 + d2 * 1.45, Rs @ Ry(arm), (2.9, 0.38, 0.48), YELLOW, {}))
+    prims.append(("cyl", tip1 - d1 * 1.6 + S((0, 0, 0.42)), tip1 + S((0, 0, 0.45)), 0.08, CHROME, {}))
+    d3 = S((math.cos(math.radians(bucket)), 0, math.sin(math.radians(bucket))))
+    prims.append(("box", tip2 + d3 * 0.45, Rs @ Ry(bucket), (0.9, 1.05, 0.75), np.array(DARK) * 1.3, {}))
+    return Prop(ce, cn, yaw, prims)
+
+
+def wheel_loader(ce, cn, yaw, lift=-8.0):
+    wheel = lambda u, v: ("cyl", (u, v - 0.28, 0.78), (u, v + 0.28, 0.78), 0.78, TYRE, {})
+    prims = [
+        ("box", (-1.9, 0, 1.45), I3, (2.4, 2.0, 1.25), YELLOW, {}),
+        ("box", (-0.35, 0, 1.2), I3, (1.4, 1.7, 0.8), YELLOW, {}),
+        ("box", (-0.45, 0, 2.45), I3, (1.25, 1.35, 1.35), GLASS, {"top": YELLOW,
+                                                                  "pattern": lambda a, f: np.where(np.abs(a[:, 2]) > 0.55, 2.6, 1.0)}),
+        ("box", (1.0, 0, 1.0), I3, (1.4, 1.1, 0.6), YELLOW, {}),
+        ("box", (-3.2, 0, 1.7), I3, (0.3, 2.1, 1.0), np.array(YELLOW) * 0.85, {}),
+        ("cyl", (-2.6, 0.6, 2.05), (-2.6, 0.6, 2.75), 0.07, DARK, {}),
+        wheel(-1.9, 1.1), wheel(-1.9, -1.1), wheel(1.15, 1.1), wheel(1.15, -1.1),
+    ]
+    for v in (0.62, -0.62):
+        a0 = np.array([0.4, v, 1.6])
+        d = np.array([math.cos(math.radians(lift)), 0, math.sin(math.radians(lift))])
+        prims.append(("box", a0 + d * 1.3, Ry(lift), (2.6, 0.22, 0.42), YELLOW, {}))
+    prims.append(("box", (3.2, 0, 0.7), I3, (0.95, 2.7, 0.85), np.array(DARK) * 1.4, {"skip": ("-z", "+z")}))
+    prims.append(("box", (2.8, 0, 0.3), I3, (0.95, 2.7, 0.06), np.array(DARK) * 1.4, {}))
+    return Prop(ce, cn, yaw, prims)
+
+
+def dump_truck(ce, cn, yaw, cab=(176, 38, 34), loaded=True):
+    wheel = lambda u, v: ("cyl", (u, v - 0.2, 0.52), (u, v + 0.2, 0.52), 0.52, TYRE, {})
+    prims = [
+        ("box", (3.05, 0, 1.85), I3, (1.7, 2.4, 1.9), cab, {"pattern": lambda a, f: np.where(
+            (f in ("+x", "+y", "-y")) & (a[:, 2] > 0.15), 0.38, 1.0)}),
+        ("box", (3.9, 0, 1.1), I3, (0.1, 2.3, 0.5), STEEL, {}),
+        ("box", (0, 0, 0.95), I3, (6.6, 1.0, 0.35), DARK, {}),
+        ("box", (-0.9, 0, 1.35), I3, (4.4, 2.4, 0.1), [92, 102, 116], {}),
+        ("box", (-0.9, 1.2, 1.9), I3, (4.4, 0.08, 1.1), [92, 102, 116], {"pattern": _stripes(0.55, 0, 0.88)}),
+        ("box", (-0.9, -1.2, 1.9), I3, (4.4, 0.08, 1.1), [92, 102, 116], {"pattern": _stripes(0.55, 0, 0.88)}),
+        ("box", (1.3, 0, 2.0), I3, (0.08, 2.4, 1.3), [92, 102, 116], {}),
+        ("box", (-3.1, 0, 1.9), I3, (0.08, 2.4, 1.1), [92, 102, 116], {}),
+        wheel(2.7, 1.05), wheel(2.7, -1.05), wheel(-0.9, 1.05), wheel(-0.9, -1.05), wheel(-2.1, 1.05), wheel(-2.1, -1.05),
+    ]
+    if loaded:
+        prims.append(("ell", (-0.9, 0, 2.2), (2.0, 1.05, 0.55), SOIL_FRESH * 1.05, {"upper_only": True, "noise": 0.1}))
+    return Prop(ce, cn, yaw, prims)
+
+
+def tree(ce, cn, h=7.0, r=2.6, seed=0):
+    """Neem / shisham style tree: trunk, a few limbs and a lumpy canopy."""
+    rng = np.random.default_rng(seed)
+    lean = rng.normal(0, 0.12, 2)
+    top = np.array([lean[0] * h * 0.3, lean[1] * h * 0.3, h * 0.55])
+    prims = [("cyl", (0, 0, 0), top, 0.17 + 0.02 * h / 7, [96, 82, 68], {"caps": False})]
+    for _ in range(3):
+        a = rng.uniform(0, 2 * math.pi)
+        end = top + np.array([math.cos(a) * r * 0.6, math.sin(a) * r * 0.6, h * 0.18])
+        prims.append(("cyl", top - np.array([0, 0, 0.4]), end, 0.07, [90, 78, 64], {"caps": False}))
+    for _ in range(rng.integers(6, 10)):
+        a, rr = rng.uniform(0, 2 * math.pi), r * rng.uniform(0.1, 0.65)
+        c = np.array([math.cos(a) * rr, math.sin(a) * rr, h * rng.uniform(0.68, 0.86)]) + np.array([*lean * h * 0.3, 0])
+        rad = r * rng.uniform(0.45, 0.7)
+        green = np.array([rng.uniform(62, 92), rng.uniform(92, 122), rng.uniform(40, 58)])
+        prims.append(("ell", c, (rad, rad * rng.uniform(0.85, 1.15), rad * 0.72), green,
+                      {"noise": 0.28, "jitter_col": 0.12, "dens": 0.45}))
+    return Prop(ce, cn, rng.uniform(0, 360), prims, solid=False)
+
+
+def worker(ce, cn, yaw, vest=(236, 118, 30), helmet=(236, 200, 40), pose=0.0):
+    navy, skin = [44, 52, 72], [150, 108, 82]
+    prims = [
+        ("cyl", (0, 0.1, 0), (0.05 * pose, 0.1, 0.86), 0.075, navy, {}),
+        ("cyl", (0, -0.1, 0), (-0.05 * pose, -0.1, 0.86), 0.075, navy, {}),
+        ("box", (0, 0, 1.17), I3, (0.26, 0.42, 0.62), vest, {}),
+        ("cyl", (0, 0.25, 1.45), (0.12 + 0.2 * pose, 0.28, 0.95), 0.05, vest, {}),
+        ("cyl", (0, -0.25, 1.45), (0.12, -0.28, 0.95), 0.05, vest, {}),
+        ("ell", (0, 0, 1.6), (0.095, 0.09, 0.115), skin, {}),
+        ("ell", (0, 0, 1.68), (0.14, 0.13, 0.1), helmet, {"upper_only": True}),
+    ]
+    return Prop(ce, cn, yaw, prims, dens=2.5, solid=False)
+
+
+def peg(ce, cn):
+    return Prop(ce, cn, 0, [("cyl", (0, 0, 0), (0, 0, 0.5), 0.025, [196, 160, 110], {}),
+                            ("cyl", (0, 0, 0.5), (0, 0, 0.62), 0.03, [210, 40, 40], {})], dens=6, solid=False)
+
+
+def total_station(ce, cn, yaw=0.0):
+    legs = [("cyl", (0.38 * math.cos(a), 0.38 * math.sin(a), 0), (0, 0, 1.35), 0.018, [196, 158, 60], {"caps": False})
+            for a in np.radians([0, 120, 240])]
+    return Prop(ce, cn, yaw, legs + [("box", (0, 0, 1.5), I3, (0.2, 0.18, 0.26), [222, 186, 40], {}),
+                                     ("cyl", (0.02, 0, 1.56), (0.16, 0, 1.56), 0.04, DARK, {})], dens=6, solid=False)
+
+
+def water_tank(ce, cn, z_on=2.6):
+    return Prop(ce, cn, 0, [("cyl", (0, 0, z_on), (0, 0, z_on + 1.05), 0.55, [36, 38, 40],
+                             {"pattern": lambda t, th: np.where((t / 0.2) % 1 < 0.15, 0.8, 1.0)})])
+
+
+def barrier(points, closed=True, spacing=2.4, height=1.05):
+    """Steel posts with red/white warning tape, along a polyline (world e/n)."""
+    pts = [np.asarray(p, float) for p in points] + ([np.asarray(points[0], float)] if closed else [])
+    props = []
+    for a, b in zip(pts[:-1], pts[1:]):
+        L = float(np.linalg.norm(b - a))
+        yaw = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+        k = max(1, int(round(L / spacing)))
+        for i in range(k):
+            pa = a + (b - a) * i / k
+            seg = L / k
+            band = lambda t, th: np.where((t / 0.2).astype(int) % 2 == 0, 1.0, 0.25)
+            props.append(Prop(pa[0], pa[1], yaw, [
+                ("cyl", (0, 0, 0), (0, 0, height), 0.022, [214, 60, 52], {"pattern": band}),
+                ("box", (seg / 2, 0, height - 0.06), I3, (seg, 0.006, 0.075), [226, 222, 214],
+                 {"skip": ("-z", "+z", "+x", "-x"), "pattern": lambda q, f: np.where(
+                     (((q[:, 0] + 50) / 0.3).astype(int) % 2 == 0)[:, None], 1.0, np.array([[0.95, 0.3, 0.27]]))}),
+            ], dens=5, solid=False))
+    return props
+
+
+def rebar_starters(ce, cn, yaw, n=3, spacing=0.45, h=0.9):
+    off = (np.arange(n) - (n - 1) / 2) * spacing
+    prims = [("cyl", (u, v, 0), (u, v, h), 0.014, [126, 74, 48], {}) for u in off for v in off]
+    return Prop(ce, cn, yaw, prims, dens=8, solid=False)
+
+
+def brick_pattern(a, face):
+    # running-bond stacked bricks: per-brick tint, darker gaps
+    u, w = a[:, 0] + 50, a[:, 2] + 50
+    row = np.floor(w / 0.075)
+    col = np.floor((u + (row % 2) * 0.115 + a[:, 1]) / 0.23)
+    h = np.sin(row * 12.9898 + col * 78.233) * 43758.5453
+    tint = 0.86 + 0.24 * (h - np.floor(h))
+    gap = ((w / 0.075) % 1 < 0.12) | (((u + (row % 2) * 0.115 + a[:, 1]) / 0.23) % 1 < 0.05)
+    return np.where(gap, 0.62, tint)
+
+
+def container_pattern(a, face):
+    mult = 1 + 0.07 * np.sin((a[:, 0] + a[:, 1]) * 2 * math.pi / 0.3)
+    if face == "-y":  # front: door and two windows
+        door = (a[:, 0] > -2.4) & (a[:, 0] < -1.5) & (a[:, 2] < 0.75)
+        win = ((np.abs(a[:, 0] - 0.2) < 0.6) | (np.abs(a[:, 0] - 1.9) < 0.6)) & (np.abs(a[:, 2] - 0.15) < 0.4)
+        mult = np.where(door, 0.42, np.where(win, 0.3, mult))
+    return mult
 
 
 # --------------------------------------------------------------------------- capture
@@ -387,11 +713,26 @@ def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg
     rgb = scene.colour(e, n, z, parts, rng)
     xyz = np.column_stack([e, n, z + rng.normal(0, 0.006, len(z))])
 
-    opts, ocol = scene.object_points(rng)
+    opts, ocol, osolid = scene.object_points(rng, density * 1.15)
+    if osolid.any():  # the scanner cannot see the ground beneath machines, containers, pipes
+        cell = 0.12
+        sp = opts[osolid]
+        key = lambda x, y: (np.floor(x / cell).astype(np.int64) * 1000003 + np.floor(y / cell).astype(np.int64))
+        ks = key(sp[:, 0], sp[:, 1])
+        order = np.argsort(ks)
+        uk, first = np.unique(ks[order], return_index=True)
+        zmax = np.maximum.reduceat(sp[order, 2], first)
+        kg = key(xyz[:, 0], xyz[:, 1])
+        pos = np.clip(np.searchsorted(uk, kg), 0, len(uk) - 1)
+        hidden = (uk[pos] == kg) & (zmax[pos] > xyz[:, 2] + 0.25)
+        xyz, rgb = xyz[~hidden], rgb[~hidden]
+    n_ground = len(xyz)
     if len(opts):
         od, _ = cKDTree(walk).query(opts[:, :2], workers=-1)
         ok = rng.random(len(opts)) < np.clip((lidar_range + 2 - od) / 2.0, 0, 1)
         xyz, rgb = np.vstack([xyz, opts[ok]]), np.vstack([rgb, ocol[ok]])
+
+    xyz, rgb = xyz.copy(), rgb * light(scene, xyz, n_ground, rng)[:, None]
 
     if max_points and len(xyz) > max_points:
         pick = rng.choice(len(xyz), max_points, replace=False)
@@ -452,6 +793,40 @@ def capture(scene, site_lat, site_lon, when, title, notes, device, seed, yaw_deg
         zf.writestr("location_fixes.csv", buf.getvalue())
         zf.writestr("mesh.ply", ply)
     return Capture(zbuf.getvalue(), length, start, yaw_deg, cam, fixes, len(xyz))
+
+
+def light(scene, xyz, n_ground, rng, cell=0.12):
+    """Baked lighting: cast shadows from the sun over a height raster (terrain + objects) and ambient occlusion."""
+    emin, emax, nmin, nmax = scene.extent
+    pad = 3.0
+    nx, ny = int((emax - emin + 2 * pad) / cell) + 1, int((nmax - nmin + 2 * pad) / cell) + 1
+    ge, gn = np.meshgrid(emin - pad + cell * np.arange(nx), nmin - pad + cell * np.arange(ny))
+    H = scene.height(ge.ravel(), gn.ravel()).reshape(ny, nx)
+    ix = np.clip(((xyz[:, 0] - emin + pad) / cell).astype(int), 0, nx - 1)
+    iy = np.clip(((xyz[:, 1] - nmin + pad) / cell).astype(int), 0, ny - 1)
+    obj = np.arange(len(xyz)) >= n_ground
+    np.maximum.at(H, (iy[obj], ix[obj]), xyz[obj, 2])
+
+    # march towards the sun; small per-point jitter of the sun direction gives soft shadow edges
+    az = math.atan2(SUN[1], SUN[0]) + rng.normal(0, 0.025, len(xyz))
+    hz = math.hypot(SUN[0], SUN[1])
+    de, dn, dz = np.cos(az) * hz, np.sin(az) * hz, SUN[2]
+    lit = np.ones(len(xyz), bool)
+    start = np.where(obj, 0.25, 0.1)
+    for st in np.concatenate([np.arange(0.0, 3.0, 0.12), np.arange(3.0, 14.0, 0.3)]):
+        t = start + st
+        jx = ((xyz[:, 0] + de * t - emin + pad) / cell).astype(int)
+        jy = ((xyz[:, 1] + dn * t - nmin + pad) / cell).astype(int)
+        inside = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny)
+        hit = inside & (H[np.clip(jy, 0, ny - 1), np.clip(jx, 0, nx - 1)] > xyz[:, 2] + dz * t + 0.04)
+        lit &= ~hit
+    shadow = np.where(lit, 1.0, 0.6)
+
+    # ambient occlusion: points lower than their surroundings (pit corners, next to walls and machines) get less sky
+    mean = uniform_filter(H, size=int(1.4 / cell))
+    lower = np.clip((mean[iy, ix] - xyz[:, 2]) / 0.8, 0, 1)
+    ao = 1 - 0.28 * lower
+    return shadow * np.where(obj, 1 - 0.12 * lower, ao)
 
 
 def write_ply(xyz, rgb):

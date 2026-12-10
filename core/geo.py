@@ -309,8 +309,11 @@ def utm_epsg(lat, lon):
 
 # --------------------------------------------------------------------------- elevation grid
 
-def build_dem(xyz, cell=None, fill_iters=4, bounds=None):
-    """Mean elevation per grid cell. bounds=(xmin, ymin, xmax, ymax) crops/pins the grid."""
+def build_dem(xyz, cell=None, fill_iters=4, bounds=None, lowest=False):
+    """Mean (or lowest) elevation per grid cell. bounds=(xmin, ymin, xmax, ymax) crops/pins the grid.
+
+    lowest=True keeps the lowest point per cell: a bare-earth-like surface that ignores tree canopy
+    and flying pixels, used for scan comparison."""
     if bounds is None:
         bounds = (xyz[:, 0].min(), xyz[:, 1].min(), xyz[:, 0].max(), xyz[:, 1].max())
     xmin, ymin, xmax, ymax = (float(b) for b in bounds)
@@ -327,6 +330,10 @@ def build_dem(xyz, cell=None, fill_iters=4, bounds=None):
     counts = np.bincount(flat, minlength=nx * ny)
     with np.errstate(invalid="ignore", divide="ignore"):
         dem = (sums / counts).reshape(ny, nx)
+    if lowest:
+        low = np.full(nx * ny, np.inf)
+        np.minimum.at(low, flat, xyz[:, 2])
+        dem = low.reshape(ny, nx)
     dem[counts.reshape(ny, nx) == 0] = np.nan
     dem = fill_small_holes(dem, fill_iters)
     return dem, {"xmin": float(xmin), "ymax": float(ymax), "cell": float(cell), "nx": nx, "ny": ny}
@@ -501,7 +508,8 @@ def _icp(src, tree, dst, rot, trans, iters, trim=0.8):
         step = np.eye(3)
         step[:2, :2] = r2
         rot = step @ rot
-        trans = step @ trans + np.array([t2[0], t2[1], (b[:, 2] - a[:, 2]).mean()])
+        # median, not mean: areas that really changed (a new pit, a moved machine) must not drag the height shift
+        trans = step @ trans + np.array([t2[0], t2[1], np.median(b[:, 2] - a[:, 2])])
     moved = src @ rot.T + trans
     dist, _ = tree.query(moved, workers=-1)
     score = float(np.sqrt((np.sort(dist)[: int(len(dist) * trim)] ** 2).mean()))
@@ -536,8 +544,8 @@ def dem_difference(xyz_a, xyz_b, cell, noise=0.02):
     if np.any(hi <= lo):
         raise ValueError("the scans do not overlap after alignment")
     bounds = (lo[0], lo[1], hi[0], hi[1])
-    dem_a, meta = build_dem(xyz_a, cell, bounds=bounds)
-    dem_b, _ = build_dem(xyz_b, cell, bounds=bounds)
+    dem_a, meta = build_dem(xyz_a, cell, bounds=bounds, lowest=True)
+    dem_b, _ = build_dem(xyz_b, cell, bounds=bounds, lowest=True)
     diff = dem_b - dem_a
     diff[np.abs(diff) < noise] = 0.0
     cell_area = meta["cell"] ** 2
