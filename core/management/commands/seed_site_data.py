@@ -187,8 +187,11 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--reset", action="store_true", help="delete all existing scans and their files first")
+        parser.add_argument("--density", type=float, default=780,
+                            help="LiDAR points per m2 (default 780; use ~400 on small servers, e.g. Render free 512 MB)")
 
-    def handle(self, *args, reset=False, **opts):
+    def handle(self, *args, reset=False, density=780, **opts):
+        self.density = density
         call_command("seed_demo")
         users = self.make_users()
         if reset:
@@ -282,7 +285,8 @@ class Command(BaseCommand):
     # ------------------------------------------------------------------ capture -> real pipeline
     def process(self, site, user, scene, when, title, notes, device, seed, yaw):
         self.stdout.write(f"{site.name}: {title} ...")
-        cap = ds.capture(scene, site.centre_lat, site.centre_lon, when, title, NOTE + notes, f"{device} (simulated)", seed, yaw)
+        cap = ds.capture(scene, site.centre_lat, site.centre_lon, when, title, NOTE + notes, f"{device} (simulated)", seed, yaw,
+                         density=self.density)
         scan = Scan.objects.create(site=site, captured_by=user, title=title, notes=NOTE + notes,
                                    device_model=f"{device} (simulated)", captured_at=when, status=Scan.QUEUED)
         name = f"session_{when:%Y%m%d_%H%M}.zip"
@@ -396,7 +400,8 @@ class Command(BaseCommand):
         when = at(2026, 12, 9, 16, 20)
         title = "Borrow pit survey after excavation resumed"
         notes = NOTE + "Upload paused on mobile data (Wi-Fi only setting); resumes at the site office."
-        cap = ds.capture(sc, site.centre_lat, site.centre_lon, when, title, notes, "iPhone 14 Pro (simulated)", 4200, -60)
+        cap = ds.capture(sc, site.centre_lat, site.centre_lon, when, title, notes, "iPhone 14 Pro (simulated)", 4200, -60,
+                         density=self.density)
         scan = Scan.objects.create(site=site, captured_by=user, title=title, notes=notes, captured_at=when,
                                    device_model="iPhone 14 Pro (simulated)", status=Scan.UPLOADING)
         chunk = 2 * 1024 * 1024

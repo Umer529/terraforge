@@ -6,6 +6,8 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
 // ------------------------------------------------------------------ map
+// Leaflet guesses its marker image folder from the CSS, which fails once collectstatic hashes the file names.
+L.Icon.Default.imagePath = new URL("../vendor/leaflet/images/", import.meta.url).href;
 const map = L.map("map", { zoomControl: true, attributionControl: true });
 // Satellite basemap (OSM's volunteer tile servers block localhost apps).
 L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
