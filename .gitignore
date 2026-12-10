@@ -30,3 +30,14 @@ Thumbs.db
 ios/**/xcuserdata/
 ios/**/DerivedData/
 ios/**/*.xcworkspace/xcuserdata/
+
+# Knowledge graph output (graphify) and local AI tool settings
+graphify-out/
+.graphify*
+.claude/settings.local.json
+
+# Secrets, logs, local archives
+.env
+.env.*
+*.log
+*.zip

@@ -22,9 +22,24 @@ Not built yet (FYP-II): photogrammetry fusion (Meshroom/AliceVision), texturing 
 ```
 setup_demo.bat
 ```
-Creates `.venv`, installs packages, creates the database, demo users and two sample scans in `sample_data/`.
+Creates `.venv`, installs packages, collects static files, creates the database, demo users, two sample scans in `sample_data/`, and the simulated site history below.
 
-Accounts (password `terraforge`): **admin** (administrator), **operator** (field operator), **reviewer** (project reviewer).
+Accounts (password `terraforge`): **admin** (administrator), **operator** (field operator), **reviewer** (project reviewer), **survey.assist** (field operator), **site.manager** (reviewer, sees only the Academic Block and the aggregate yard).
+
+### Simulated site history (`manage.py seed_site_data`)
+
+The iOS app has not yet run on a LiDAR iPhone, so the dashboard is filled with **simulated** captures (`core/demo_scenes.py`). Each one is written in the app's exact package format (manifest, GPS fixes with camera poses, ARKit y-up `mesh.ply`) with realistic phone effects: ~5.6 m LiDAR range along a ~100-160 m walk, few returns from water, flying-pixel outliers and 1-2 m drifting GPS error. The packages are then processed by the **real worker pipeline**, so every DEM, GeoTIFF, point cloud, saved measurement and comparison is computed by our code. All of them are labelled "(simulated)" in the device model and notes.
+
+| Site | Scans | What it shows |
+|---|---|---|
+| FAST Lahore - New Academic Block (foundation) | 3 Nov, 17 Nov, 1 Dec, 8 Dec | baseline, excavation to -1.4 m, formation at -2.6 m with PCC, footing pads; spoil heap shrinking |
+| Raiwind Road Housing - Block C sewer line | 21 Nov, 29 Nov | trench, spoil windrow, manholes, pipes; partly backfilled |
+| Bund Road aggregate yard | 10 Nov, 24 Nov, 6 Dec | stockpile inventory (sand, crush, brick bats), loader moving |
+| Ring Road borrow pit - Section 4 | 25 Nov, 2 Dec, 9 Dec | ponded water; a **failed** scan (tracking lost, 64 points) and an **upload paused** at 4 of 8 chunks |
+
+True vs measured (examples): sand stock 110.4 vs 110.7 m³, crush 60.8 vs 61.8 m³. Known limitation: on flat yards with moving equipment the ICP alignment between visits can be off by ~0.5 m (visible as red/blue edges on piles); fixing that (masking changed areas, ground control points) is FYP-II work.
+
+`python manage.py seed_site_data --reset` deletes all scans first.
 
 ## Run
 
